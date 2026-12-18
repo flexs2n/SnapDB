@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use snapdb_engine::{
     CanonicalRow, CanonicalValue, ColumnIr, EngineError, ForeignKeyIr, IndexIr, SchemaIr, TableIr,
+    TriggerIr, ViewIr,
 };
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Row};
@@ -32,11 +33,19 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
                 primary_key,
                 indexes,
                 foreign_keys,
+                check_constraints: Vec::new(),
             },
         );
     }
 
-    Ok(SchemaIr { tables })
+    let views = load_views(client).await?;
+    let triggers = load_triggers(client).await?;
+
+    Ok(SchemaIr {
+        tables,
+        views,
+        triggers,
+    })
 }
 
 pub async fn estimate_row_count(client: &Client, table: &str) -> Result<usize, EngineError> {
@@ -52,7 +61,7 @@ pub async fn estimate_row_count(client: &Client, table: &str) -> Result<usize, E
 pub async fn fetch_pk_chunk(
     client: &Client,
     table: &TableIr,
-    offset: usize,
+    after_pk: Option<&[CanonicalValue]>,
     limit: usize,
 ) -> Result<Vec<CanonicalRow>, EngineError> {
     if table.primary_key.is_empty() {
@@ -65,21 +74,50 @@ pub async fn fetch_pk_chunk(
         .map(|c| format!("{}::text", quote_ident(&c.name)))
         .collect::<Vec<_>>()
         .join(", ");
-    let order_by = table
+    let pk_exprs: Vec<String> = table
         .primary_key
         .iter()
-        .map(|pk| format!("{} ASC", quote_ident(pk)))
+        .map(|pk| pg_pk_order_expr(table, pk))
+        .collect();
+    let order_by = pk_exprs
+        .iter()
+        .map(|expr| format!("{expr} ASC"))
         .collect::<Vec<_>>()
         .join(", ");
+
+    let where_clause = if let Some(cursor) = after_pk
+        && cursor.len() == table.primary_key.len()
+    {
+        let mut disjuncts = Vec::with_capacity(cursor.len());
+        for i in 0..cursor.len() {
+            let mut conjuncts = Vec::with_capacity(i + 1);
+            for j in 0..i {
+                conjuncts.push(format!(
+                    "{} = {}",
+                    pk_exprs[j],
+                    pg_literal(&cursor[j], table, &table.primary_key[j])
+                ));
+            }
+            conjuncts.push(format!(
+                "{} > {}",
+                pk_exprs[i],
+                pg_literal(&cursor[i], table, &table.primary_key[i])
+            ));
+            disjuncts.push(format!("({})", conjuncts.join(" AND ")));
+        }
+        format!(" WHERE {}", disjuncts.join(" OR "))
+    } else {
+        String::new()
+    };
+
     let sql = format!(
-        "SELECT {col_list} FROM {} ORDER BY {order_by} LIMIT $1 OFFSET $2",
+        "SELECT {col_list} FROM {}{where_clause} ORDER BY {order_by} LIMIT $1",
         quote_ident(&table.name)
     );
 
     let limit_i64 = limit as i64;
-    let offset_i64 = offset as i64;
     let pg_rows = client
-        .query(&sql, &[&limit_i64, &offset_i64])
+        .query(&sql, &[&limit_i64])
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
 
@@ -140,6 +178,97 @@ fn is_integer_type(sql_type: &str) -> bool {
         sql_type.to_ascii_uppercase().as_str(),
         "SMALLINT" | "INTEGER" | "BIGINT" | "INT2" | "INT4" | "INT8"
     )
+}
+
+fn pg_pk_order_expr(table: &TableIr, pk_col: &str) -> String {
+    let is_text = table
+        .columns
+        .iter()
+        .find(|c| c.name == pk_col)
+        .is_some_and(|c| {
+            let u = c.sql_type.to_ascii_uppercase();
+            u.contains("CHAR") || u.contains("TEXT")
+        });
+    if is_text {
+        format!("{} COLLATE \"C\"", quote_ident(pk_col))
+    } else {
+        quote_ident(pk_col)
+    }
+}
+
+fn pg_literal(val: &CanonicalValue, table: &TableIr, pk_col: &str) -> String {
+    match val {
+        CanonicalValue::Null => "NULL".to_string(),
+        CanonicalValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        CanonicalValue::Int(i) => i.to_string(),
+        CanonicalValue::Text(s) => {
+            let escaped = s.replace('\'', "''");
+            let is_text = table
+                .columns
+                .iter()
+                .find(|c| c.name == pk_col)
+                .is_some_and(|c| {
+                    let u = c.sql_type.to_ascii_uppercase();
+                    u.contains("CHAR") || u.contains("TEXT")
+                });
+            if is_text {
+                format!("'{escaped}' COLLATE \"C\"")
+            } else {
+                format!("'{escaped}'")
+            }
+        }
+        CanonicalValue::Bytes(b) => {
+            let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("'\\x{hex}'::bytea")
+        }
+    }
+}
+
+async fn load_views(client: &Client) -> Result<BTreeMap<String, ViewIr>, EngineError> {
+    let rows = client
+        .query(
+            "SELECT viewname, COALESCE(definition, '') FROM pg_views WHERE schemaname = current_schema() ORDER BY viewname",
+            &[],
+        )
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let mut views = BTreeMap::new();
+    for row in rows {
+        let name: String = row.get(0);
+        let definition: String = row.get(1);
+        views.insert(name.clone(), ViewIr { name, definition });
+    }
+    Ok(views)
+}
+
+async fn load_triggers(client: &Client) -> Result<BTreeMap<String, TriggerIr>, EngineError> {
+    let rows = client
+        .query(
+            "SELECT t.tgname, c.relname, pg_get_triggerdef(t.oid)
+             FROM pg_trigger t
+             JOIN pg_class c ON c.oid = t.tgrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+             ORDER BY t.tgname",
+            &[],
+        )
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let mut triggers = BTreeMap::new();
+    for row in rows {
+        let name: String = row.get(0);
+        let table: String = row.get(1);
+        let definition: String = row.get(2);
+        triggers.insert(
+            name.clone(),
+            TriggerIr {
+                name,
+                table,
+                definition,
+            },
+        );
+    }
+    Ok(triggers)
 }
 
 async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, EngineError> {

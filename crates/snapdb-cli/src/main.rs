@@ -613,8 +613,8 @@ async fn dispatch(
             fail_on_schema_drift,
         } => {
             let snapdb = SnapDb::open(cwd)?;
-            let report = snapdb
-                .diff(
+            let (report, violations) = snapdb
+                .diff_with_guardrail(
                     base.as_deref(),
                     target.as_deref(),
                     &DiffOptions {
@@ -632,6 +632,36 @@ async fn dispatch(
                     },
                 )
                 .await?;
+            if !violations.is_empty() {
+                if as_json {
+                    let err = CoreError::DiffGuardrailFailed(violations.clone());
+                    let envelope = json!({
+                        "schema_version": "1.0",
+                        "command": "diff",
+                        "status": "error",
+                        "data": report,
+                        "error": {
+                            "code": err.code(),
+                            "message": err.to_string(),
+                            "remediation": err.remediation(),
+                            "violations": violations,
+                        }
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&envelope).unwrap_or_default()
+                    );
+                    return Ok(snapdb_core::EXIT_DIFF_ASSERT_FAILED);
+                }
+                if markdown {
+                    print!("{}", format_markdown(&report));
+                } else if sql {
+                    println!("{}", format_sql_patch(&report));
+                } else {
+                    print!("{}", format_terminal(&report));
+                }
+                return Err(CoreError::DiffGuardrailFailed(violations));
+            }
             if as_json {
                 print_json_ok("diff", &report);
             } else if markdown {

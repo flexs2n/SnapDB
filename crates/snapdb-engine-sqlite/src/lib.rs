@@ -174,14 +174,15 @@ impl DatabaseEngine for SqliteEngine {
         &self,
         target_ref: &str,
         table: &TableIr,
-        offset: usize,
+        after_pk: Option<&[snapdb_engine::CanonicalValue]>,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, EngineError> {
         let target = PathBuf::from(target_ref);
         let table = table.clone();
+        let after_owned = after_pk.map(|s| s.to_vec());
         tokio::task::spawn_blocking(move || {
             let conn = open_readonly(&target)?;
-            introspect::fetch_pk_chunk(&conn, &table, offset, limit)
+            introspect::fetch_pk_chunk(&conn, &table, after_owned.as_deref(), limit)
         })
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?
@@ -367,7 +368,7 @@ mod tests {
         assert!(users.indexes.contains_key("idx_users_email"));
 
         let rows = engine
-            .fetch_pk_chunk(&branch.to_string_lossy(), users, 0, 10)
+            .fetch_pk_chunk(&branch.to_string_lossy(), users, None, 10)
             .await
             .expect("rows");
         assert_eq!(rows.len(), 2);

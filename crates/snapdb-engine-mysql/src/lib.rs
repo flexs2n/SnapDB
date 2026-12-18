@@ -337,12 +337,13 @@ impl DatabaseEngine for MysqlEngine {
         &self,
         target_ref: &str,
         table: &TableIr,
-        offset: usize,
+        after_pk: Option<&[CanonicalValue]>,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, EngineError> {
         let this = self.clone();
         let db = target_ref.to_string();
         let tbl = table.clone();
+        let after_owned = after_pk.map(|s| s.to_vec());
         tokio::task::spawn_blocking(move || {
             if tbl.primary_key.is_empty() {
                 return Ok(Vec::new());
@@ -353,14 +354,34 @@ impl DatabaseEngine for MysqlEngine {
                 .map(|c| quote_ident(&c.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let order = tbl
+            let pk_exprs: Vec<String> = tbl
                 .primary_key
                 .iter()
-                .map(|pk| format!("{} ASC", quote_ident(pk)))
+                .map(|pk| mysql_pk_order_expr(&tbl, pk))
+                .collect();
+            let order = pk_exprs
+                .iter()
+                .map(|expr| format!("{expr} ASC"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let where_clause = if let Some(cursor) = after_owned.as_deref()
+                && cursor.len() == tbl.primary_key.len()
+            {
+                let mut disjuncts = Vec::with_capacity(cursor.len());
+                for i in 0..cursor.len() {
+                    let mut conjuncts = Vec::with_capacity(i + 1);
+                    for j in 0..i {
+                        conjuncts.push(format!("{} = {}", pk_exprs[j], mysql_literal(&cursor[j])));
+                    }
+                    conjuncts.push(format!("{} > {}", pk_exprs[i], mysql_literal(&cursor[i])));
+                    disjuncts.push(format!("({})", conjuncts.join(" AND ")));
+                }
+                format!(" WHERE {}", disjuncts.join(" OR "))
+            } else {
+                String::new()
+            };
             let sql = format!(
-                "SELECT {cols} FROM {} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                "SELECT {cols} FROM {}{where_clause} ORDER BY {order} LIMIT {limit}",
                 quote_ident(&tbl.name)
             );
             let out = this.run_sql(Some(&db), &sql)?;
@@ -399,6 +420,7 @@ fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineEr
             primary_key: Vec::new(),
             indexes: BTreeMap::new(),
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         });
         entry.columns.push(ColumnIr {
             name: col_name.clone(),
@@ -411,7 +433,43 @@ fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineEr
         }
     }
 
-    Ok(SchemaIr { tables })
+    Ok(SchemaIr {
+        tables,
+        views: BTreeMap::new(),
+        triggers: BTreeMap::new(),
+    })
+}
+
+fn mysql_pk_order_expr(table: &TableIr, pk_col: &str) -> String {
+    let is_text = table
+        .columns
+        .iter()
+        .find(|c| c.name == pk_col)
+        .is_some_and(|c| {
+            let u = c.sql_type.to_ascii_uppercase();
+            u.contains("CHAR") || u.contains("TEXT")
+        });
+    if is_text {
+        format!("BINARY {}", quote_ident(pk_col))
+    } else {
+        quote_ident(pk_col)
+    }
+}
+
+fn mysql_literal(val: &CanonicalValue) -> String {
+    match val {
+        CanonicalValue::Null => "NULL".to_string(),
+        CanonicalValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        CanonicalValue::Int(i) => i.to_string(),
+        CanonicalValue::Text(s) => {
+            let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("BINARY '{escaped}'")
+        }
+        CanonicalValue::Bytes(b) => {
+            let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("X'{hex}'")
+        }
+    }
 }
 
 pub fn parse_tsv_rows(raw: &str, table: &TableIr) -> Vec<CanonicalRow> {
@@ -506,6 +564,7 @@ mod tests {
             primary_key: vec!["id".to_string()],
             indexes: BTreeMap::new(),
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
         let rows = parse_tsv_rows("1\ta@example.com\n2\tNULL\n", &table);
         assert_eq!(rows.len(), 2);

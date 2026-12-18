@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use rusqlite::Connection;
-use rusqlite::types::ValueRef;
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{Connection, params_from_iter};
 use snapdb_engine::{
     CanonicalRow, CanonicalValue, ColumnIr, EngineError, ForeignKeyIr, IndexIr, SchemaIr, TableIr,
+    TriggerIr, ViewIr,
 };
 
 pub fn introspect_schema(conn: &Connection) -> Result<SchemaIr, EngineError> {
@@ -25,7 +26,14 @@ pub fn introspect_schema(conn: &Connection) -> Result<SchemaIr, EngineError> {
         tables.insert(table_name, table);
     }
 
-    Ok(SchemaIr { tables })
+    let views = load_views(conn)?;
+    let triggers = load_triggers(conn)?;
+
+    Ok(SchemaIr {
+        tables,
+        views,
+        triggers,
+    })
 }
 
 pub fn estimate_row_count(conn: &Connection, table: &str) -> Result<usize, EngineError> {
@@ -39,7 +47,7 @@ pub fn estimate_row_count(conn: &Connection, table: &str) -> Result<usize, Engin
 pub fn fetch_pk_chunk(
     conn: &Connection,
     table: &TableIr,
-    offset: usize,
+    after_pk: Option<&[CanonicalValue]>,
     limit: usize,
 ) -> Result<Vec<CanonicalRow>, EngineError> {
     if table.primary_key.is_empty() {
@@ -52,22 +60,49 @@ pub fn fetch_pk_chunk(
         .map(|c| quote_ident(&c.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let order_by = table
+    let pk_exprs: Vec<String> = table
         .primary_key
         .iter()
-        .map(|pk| format!("{} ASC", quote_ident(pk)))
+        .map(|pk| pk_order_expr(table, pk))
+        .collect();
+    let order_by = pk_exprs
+        .iter()
+        .map(|expr| format!("{expr} ASC"))
         .collect::<Vec<_>>()
         .join(", ");
+
+    let mut params: Vec<SqlValue> = Vec::new();
+    let where_clause = if let Some(cursor) = after_pk
+        && cursor.len() == table.primary_key.len()
+    {
+        let mut disjuncts = Vec::with_capacity(cursor.len());
+        for i in 0..cursor.len() {
+            let mut conjuncts = Vec::with_capacity(i + 1);
+            for j in 0..i {
+                params.push(canonical_to_sql(&cursor[j]));
+                conjuncts.push(format!("{} = ?{}", pk_exprs[j], params.len()));
+            }
+            params.push(canonical_to_sql(&cursor[i]));
+            conjuncts.push(format!("{} > ?{}", pk_exprs[i], params.len()));
+            disjuncts.push(format!("({})", conjuncts.join(" AND ")));
+        }
+        format!(" WHERE {}", disjuncts.join(" OR "))
+    } else {
+        String::new()
+    };
+
+    params.push(SqlValue::Integer(limit as i64));
     let sql = format!(
-        "SELECT {col_list} FROM {} ORDER BY {order_by} LIMIT ?1 OFFSET ?2",
-        quote_ident(&table.name)
+        "SELECT {col_list} FROM {}{where_clause} ORDER BY {order_by} LIMIT ?{}",
+        quote_ident(&table.name),
+        params.len()
     );
 
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| EngineError::Backend(e.to_string()))?;
     let mut rows_iter = stmt
-        .query(rusqlite::params![limit as i64, offset as i64])
+        .query(params_from_iter(params))
         .map_err(|e| EngineError::Backend(e.to_string()))?;
 
     let mut rows = Vec::new();
@@ -99,6 +134,7 @@ fn introspect_table(conn: &Connection, table_name: &str) -> Result<TableIr, Engi
     let (columns, primary_key) = load_columns_and_pk(conn, table_name)?;
     let indexes = load_indexes(conn, table_name)?;
     let foreign_keys = load_foreign_keys(conn, table_name)?;
+    let check_constraints = load_check_constraints(conn, table_name)?;
 
     Ok(TableIr {
         name: table_name.to_string(),
@@ -106,7 +142,136 @@ fn introspect_table(conn: &Connection, table_name: &str) -> Result<TableIr, Engi
         primary_key,
         indexes,
         foreign_keys,
+        check_constraints,
     })
+}
+
+fn load_views(conn: &Connection) -> Result<BTreeMap<String, ViewIr>, EngineError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'view' ORDER BY name",
+        )
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let mut views = BTreeMap::new();
+    for item in rows {
+        let (name, definition) = item.map_err(|e| EngineError::Backend(e.to_string()))?;
+        views.insert(name.clone(), ViewIr { name, definition });
+    }
+    Ok(views)
+}
+
+fn load_triggers(conn: &Connection) -> Result<BTreeMap<String, TriggerIr>, EngineError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, COALESCE(tbl_name, ''), COALESCE(sql, '') FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+        )
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let mut triggers = BTreeMap::new();
+    for item in rows {
+        let (name, table, definition) = item.map_err(|e| EngineError::Backend(e.to_string()))?;
+        triggers.insert(
+            name.clone(),
+            TriggerIr {
+                name,
+                table,
+                definition,
+            },
+        );
+    }
+    Ok(triggers)
+}
+
+fn load_check_constraints(conn: &Connection, table_name: &str) -> Result<Vec<String>, EngineError> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![table_name],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(ddl) = sql else {
+        return Ok(Vec::new());
+    };
+    let mut checks = Vec::new();
+    let upper = ddl.to_ascii_uppercase();
+    let mut search_from = 0usize;
+    while let Some(pos) = upper[search_from..].find("CHECK") {
+        let abs = search_from + pos + 5;
+        let rest = &ddl[abs..];
+        let trimmed = rest.trim_start();
+        if let Some(after_open) = trimmed.strip_prefix('(') {
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (i, ch) in after_open.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                checks.push(after_open[..end].trim().to_string());
+                search_from = abs + (rest.len() - after_open.len()) + end + 1;
+                continue;
+            }
+        }
+        search_from = abs;
+    }
+    checks.sort();
+    Ok(checks)
+}
+
+fn pk_order_expr(table: &TableIr, pk_col: &str) -> String {
+    let is_text = table
+        .columns
+        .iter()
+        .find(|c| c.name == pk_col)
+        .is_some_and(|c| is_text_sql_type(&c.sql_type));
+    if is_text {
+        format!("{} COLLATE BINARY", quote_ident(pk_col))
+    } else {
+        quote_ident(pk_col)
+    }
+}
+
+fn is_text_sql_type(sql_type: &str) -> bool {
+    let upper = sql_type.to_ascii_uppercase();
+    upper.is_empty()
+        || upper.contains("CHAR")
+        || upper.contains("TEXT")
+        || upper.contains("CLOB")
+        || upper.contains("VARCHAR")
+}
+
+fn canonical_to_sql(val: &CanonicalValue) -> SqlValue {
+    match val {
+        CanonicalValue::Null => SqlValue::Null,
+        CanonicalValue::Bool(b) => SqlValue::Integer(i64::from(*b)),
+        CanonicalValue::Int(i) => SqlValue::Integer(*i),
+        CanonicalValue::Text(s) => SqlValue::Text(s.clone()),
+        CanonicalValue::Bytes(b) => SqlValue::Blob(b.clone()),
+    }
 }
 
 fn load_columns_and_pk(

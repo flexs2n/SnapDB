@@ -42,11 +42,16 @@ pub fn introspect_schema(db_path: &Path) -> Result<SchemaIr, EngineError> {
                 primary_key,
                 indexes: BTreeMap::new(),
                 foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
             },
         );
     }
 
-    Ok(SchemaIr { tables })
+    Ok(SchemaIr {
+        tables,
+        views: BTreeMap::new(),
+        triggers: BTreeMap::new(),
+    })
 }
 
 pub fn estimate_row_count(db_path: &Path, table: &str) -> Result<usize, EngineError> {
@@ -63,7 +68,7 @@ pub fn estimate_row_count(db_path: &Path, table: &str) -> Result<usize, EngineEr
 pub fn fetch_pk_chunk(
     db_path: &Path,
     table: &TableIr,
-    offset: usize,
+    after_pk: Option<&[CanonicalValue]>,
     limit: usize,
 ) -> Result<Vec<CanonicalRow>, EngineError> {
     if table.primary_key.is_empty() {
@@ -76,19 +81,68 @@ pub fn fetch_pk_chunk(
         .map(|c| quote_ident(&c.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let order_by = table
+    let pk_exprs: Vec<String> = table
         .primary_key
         .iter()
-        .map(|pk| format!("{} ASC", quote_ident(pk)))
+        .map(|pk| duck_pk_order_expr(table, pk))
+        .collect();
+    let order_by = pk_exprs
+        .iter()
+        .map(|expr| format!("{expr} ASC"))
         .collect::<Vec<_>>()
         .join(", ");
+    let where_clause = if let Some(cursor) = after_pk
+        && cursor.len() == table.primary_key.len()
+    {
+        let mut disjuncts = Vec::with_capacity(cursor.len());
+        for i in 0..cursor.len() {
+            let mut conjuncts = Vec::with_capacity(i + 1);
+            for j in 0..i {
+                conjuncts.push(format!("{} = {}", pk_exprs[j], duck_literal(&cursor[j])));
+            }
+            conjuncts.push(format!("{} > {}", pk_exprs[i], duck_literal(&cursor[i])));
+            disjuncts.push(format!("({})", conjuncts.join(" AND ")));
+        }
+        format!(" WHERE {}", disjuncts.join(" OR "))
+    } else {
+        String::new()
+    };
     let sql = format!(
-        "SELECT {col_list} FROM {} ORDER BY {order_by} LIMIT {limit} OFFSET {offset};",
+        "SELECT {col_list} FROM {}{where_clause} ORDER BY {order_by} LIMIT {limit};",
         quote_ident(&table.name)
     );
 
     let json_rows = run_duckdb_query(db_path, true, &sql)?;
     Ok(decode_json_rows(&json_rows, table))
+}
+
+fn duck_pk_order_expr(table: &TableIr, pk_col: &str) -> String {
+    let is_text = table
+        .columns
+        .iter()
+        .find(|c| c.name == pk_col)
+        .is_some_and(|c| {
+            let u = c.sql_type.to_ascii_uppercase();
+            u.contains("CHAR") || u.contains("TEXT") || u.contains("STRING")
+        });
+    if is_text {
+        format!("{} COLLATE POSIX", quote_ident(pk_col))
+    } else {
+        quote_ident(pk_col)
+    }
+}
+
+fn duck_literal(val: &CanonicalValue) -> String {
+    match val {
+        CanonicalValue::Null => "NULL".to_string(),
+        CanonicalValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        CanonicalValue::Int(i) => i.to_string(),
+        CanonicalValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        CanonicalValue::Bytes(b) => {
+            let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("from_hex('{hex}')")
+        }
+    }
 }
 
 pub fn decode_json_rows(json_rows: &[Value], table: &TableIr) -> Vec<CanonicalRow> {

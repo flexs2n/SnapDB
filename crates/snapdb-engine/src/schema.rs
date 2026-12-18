@@ -5,12 +5,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaIr {
     pub tables: BTreeMap<String, TableIr>,
+    #[serde(default)]
+    pub views: BTreeMap<String, ViewIr>,
+    #[serde(default)]
+    pub triggers: BTreeMap<String, TriggerIr>,
 }
 
 impl SchemaIr {
     pub fn empty() -> Self {
         Self {
             tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+            triggers: BTreeMap::new(),
         }
     }
 
@@ -21,12 +27,27 @@ impl SchemaIr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewIr {
+    pub name: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerIr {
+    pub name: String,
+    pub table: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableIr {
     pub name: String,
     pub columns: Vec<ColumnIr>,
     pub primary_key: Vec<String>,
     pub indexes: BTreeMap<String, IndexIr>,
     pub foreign_keys: Vec<ForeignKeyIr>,
+    #[serde(default)]
+    pub check_constraints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

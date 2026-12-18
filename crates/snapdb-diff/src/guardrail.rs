@@ -49,6 +49,18 @@ pub fn evaluate_guardrails(
                         message: format!("column '{table}.{column}' was dropped"),
                     });
                 }
+                SchemaChange::ViewDropped { view } => {
+                    violations.push(GuardrailViolation {
+                        rule: "fail_on_destructive".to_string(),
+                        message: format!("view '{view}' was dropped"),
+                    });
+                }
+                SchemaChange::TriggerDropped { trigger, table } => {
+                    violations.push(GuardrailViolation {
+                        rule: "fail_on_destructive".to_string(),
+                        message: format!("trigger '{trigger}' on '{table}' was dropped"),
+                    });
+                }
                 SchemaChange::ColumnModified {
                     table,
                     column,
@@ -56,24 +68,27 @@ pub fn evaluate_guardrails(
                     to_type,
                     from_nullable,
                     to_nullable,
-                } if (from_type != to_type || (*from_nullable && !*to_nullable)) => {
-                    violations.push(GuardrailViolation {
-                        rule: "fail_on_destructive".to_string(),
-                        message: format!(
-                            "column '{table}.{column}' altered ({from_type} -> {to_type})"
-                        ),
-                    });
+                    to_default,
+                    ..
+                } => {
+                    let narrowed_type =
+                        from_type != to_type && !is_safe_type_widening(from_type, to_type);
+                    let tightened_null = *from_nullable && !*to_nullable && to_default.is_none();
+                    if narrowed_type || tightened_null {
+                        violations.push(GuardrailViolation {
+                            rule: "fail_on_destructive".to_string(),
+                            message: format!(
+                                "column '{table}.{column}' destructively altered ({from_type} -> {to_type})"
+                            ),
+                        });
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    let max_deletes = policy
-        .max_deletes
-        .or_else(|| policy.fail_on_destructive.then_some(0));
-
-    if let Some(limit) = max_deletes {
+    if let Some(limit) = policy.max_deletes {
         for row_diff in &report.row_summary {
             if let TableRowDiff::Diffed { table, deleted, .. } = row_diff
                 && *deleted > limit
@@ -89,4 +104,43 @@ pub fn evaluate_guardrails(
     }
 
     violations
+}
+
+fn is_safe_type_widening(from: &str, to: &str) -> bool {
+    let f = from.trim().to_ascii_uppercase();
+    let t = to.trim().to_ascii_uppercase();
+    if f == t {
+        return true;
+    }
+    if matches!(
+        (f.as_str(), t.as_str()),
+        (
+            "SMALLINT" | "INT2",
+            "INTEGER" | "INT" | "INT4" | "BIGINT" | "INT8"
+        ) | ("INTEGER" | "INT" | "INT4", "BIGINT" | "INT8")
+            | ("REAL" | "FLOAT4", "DOUBLE PRECISION" | "FLOAT8")
+    ) {
+        return true;
+    }
+    if t == "TEXT"
+        && (f.starts_with("VARCHAR") || f.starts_with("CHARACTER VARYING") || f.starts_with("CHAR"))
+    {
+        return true;
+    }
+    if let (Some(fn_len), Some(tn_len)) = (extract_type_length(&f), extract_type_length(&t))
+        && type_base_name(&f) == type_base_name(&t)
+        && tn_len >= fn_len
+    {
+        return true;
+    }
+    false
+}
+
+fn type_base_name(sql_type: &str) -> &str {
+    sql_type.split('(').next().unwrap_or(sql_type).trim()
+}
+
+fn extract_type_length(sql_type: &str) -> Option<usize> {
+    let inner = sql_type.split('(').nth(1)?.split(')').next()?;
+    inner.trim().parse::<usize>().ok()
 }

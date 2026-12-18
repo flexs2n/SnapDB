@@ -62,6 +62,7 @@ fn guardrails_flag_dropped_tables_and_excess_deletes() {
             primary_key: vec!["id".to_string()],
             indexes: BTreeMap::new(),
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         },
     );
     let target = SchemaIr::empty();

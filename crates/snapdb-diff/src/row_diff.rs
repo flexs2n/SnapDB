@@ -182,7 +182,7 @@ struct ChunkCursor<'a> {
     engine: &'a dyn DatabaseEngine,
     target_ref: &'a str,
     table: &'a TableIr,
-    offset: usize,
+    last_pk: Option<Vec<CanonicalValue>>,
     buffer: Vec<CanonicalRow>,
     index: usize,
     exhausted: bool,
@@ -194,7 +194,7 @@ impl<'a> ChunkCursor<'a> {
             engine,
             target_ref,
             table,
-            offset: 0,
+            last_pk: None,
             buffer: Vec::new(),
             index: 0,
             exhausted: false,
@@ -207,12 +207,19 @@ impl<'a> ChunkCursor<'a> {
         }
         let chunk = self
             .engine
-            .fetch_pk_chunk(self.target_ref, self.table, self.offset, CHUNK_SIZE)
+            .fetch_pk_chunk(
+                self.target_ref,
+                self.table,
+                self.last_pk.as_deref(),
+                CHUNK_SIZE,
+            )
             .await?;
         if chunk.len() < CHUNK_SIZE {
             self.exhausted = true;
         }
-        self.offset += chunk.len();
+        if let Some(last) = chunk.last() {
+            self.last_pk = Some(last.pk.clone());
+        }
         self.buffer = chunk;
         self.index = 0;
         Ok(())

@@ -8,7 +8,8 @@ use thiserror::Error;
 
 pub use guard::validate_local_dsn;
 pub use schema::{
-    CanonicalRow, CanonicalValue, ColumnIr, ForeignKeyIr, IndexIr, SchemaIr, TableIr,
+    CanonicalRow, CanonicalValue, ColumnIr, ForeignKeyIr, IndexIr, SchemaIr, TableIr, TriggerIr,
+    ViewIr,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +110,7 @@ pub trait DatabaseEngine: Send + Sync {
         &self,
         target_ref: &str,
         table: &TableIr,
-        offset: usize,
+        after_pk: Option<&[CanonicalValue]>,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, EngineError>;
 }

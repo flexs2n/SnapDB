@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use snapdb_engine::{ColumnIr, ForeignKeyIr, IndexIr, SchemaIr, TableIr};
+use snapdb_engine::{ColumnIr, ForeignKeyIr, IndexIr, SchemaIr, TableIr, TriggerIr, ViewIr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SchemaChange {
     TableAdded {
         table: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        columns: Vec<ColumnIr>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_key: Vec<String>,
     },
     TableDropped {
         table: String,
@@ -17,6 +21,8 @@ pub enum SchemaChange {
         column: String,
         sql_type: String,
         nullable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_expr: Option<String>,
     },
     ColumnDropped {
         table: String,
@@ -29,6 +35,10 @@ pub enum SchemaChange {
         to_type: String,
         from_nullable: bool,
         to_nullable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_default: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_default: Option<String>,
     },
     IndexAdded {
         table: String,
@@ -43,16 +53,55 @@ pub enum SchemaChange {
     IndexModified {
         table: String,
         index: String,
+        #[serde(default)]
+        unique: bool,
+        #[serde(default)]
+        columns: Vec<String>,
     },
     ForeignKeyAdded {
         table: String,
         columns: Vec<String>,
         ref_table: String,
+        #[serde(default)]
+        ref_columns: Vec<String>,
     },
     ForeignKeyDropped {
         table: String,
         columns: Vec<String>,
         ref_table: String,
+    },
+    CheckConstraintAdded {
+        table: String,
+        expr: String,
+    },
+    CheckConstraintDropped {
+        table: String,
+        expr: String,
+    },
+    ViewAdded {
+        view: String,
+        definition: String,
+    },
+    ViewDropped {
+        view: String,
+    },
+    ViewModified {
+        view: String,
+        definition: String,
+    },
+    TriggerAdded {
+        trigger: String,
+        table: String,
+        definition: String,
+    },
+    TriggerDropped {
+        trigger: String,
+        table: String,
+    },
+    TriggerModified {
+        trigger: String,
+        table: String,
+        definition: String,
     },
 }
 
@@ -72,6 +121,8 @@ pub fn diff_schema(base: &SchemaIr, target: &SchemaIr) -> Vec<SchemaChange> {
             None => {
                 changes.push(SchemaChange::TableAdded {
                     table: table_name.clone(),
+                    columns: target_table.columns.clone(),
+                    primary_key: target_table.primary_key.clone(),
                 });
             }
             Some(base_table) => {
@@ -79,6 +130,9 @@ pub fn diff_schema(base: &SchemaIr, target: &SchemaIr) -> Vec<SchemaChange> {
             }
         }
     }
+
+    diff_views(&base.views, &target.views, &mut changes);
+    diff_triggers(&base.triggers, &target.triggers, &mut changes);
 
     changes
 }
@@ -90,6 +144,12 @@ fn diff_table(base: &TableIr, target: &TableIr, changes: &mut Vec<SchemaChange>)
         &base.name,
         &base.foreign_keys,
         &target.foreign_keys,
+        changes,
+    );
+    diff_check_constraints(
+        &base.name,
+        &base.check_constraints,
+        &target.check_constraints,
         changes,
     );
 }
@@ -122,10 +182,14 @@ fn diff_columns(
                     column: col.name.clone(),
                     sql_type: col.sql_type.clone(),
                     nullable: col.nullable,
+                    default_expr: col.default_expr.clone(),
                 });
             }
             Some(prev) => {
-                if prev.sql_type != col.sql_type || prev.nullable != col.nullable {
+                if prev.sql_type != col.sql_type
+                    || prev.nullable != col.nullable
+                    || prev.default_expr != col.default_expr
+                {
                     changes.push(SchemaChange::ColumnModified {
                         table: table.to_string(),
                         column: col.name.clone(),
@@ -133,6 +197,8 @@ fn diff_columns(
                         to_type: col.sql_type.clone(),
                         from_nullable: prev.nullable,
                         to_nullable: col.nullable,
+                        from_default: prev.default_expr.clone(),
+                        to_default: col.default_expr.clone(),
                     });
                 }
             }
@@ -169,6 +235,8 @@ fn diff_indexes(
                 changes.push(SchemaChange::IndexModified {
                     table: table.to_string(),
                     index: name.clone(),
+                    unique: idx.unique,
+                    columns: idx.columns.clone(),
                 });
             }
             _ => {}
@@ -198,7 +266,89 @@ fn diff_foreign_keys(
                 table: table.to_string(),
                 columns: fk.columns.clone(),
                 ref_table: fk.ref_table.clone(),
+                ref_columns: fk.ref_columns.clone(),
             });
+        }
+    }
+}
+
+fn diff_check_constraints(
+    table: &str,
+    base_checks: &[String],
+    target_checks: &[String],
+    changes: &mut Vec<SchemaChange>,
+) {
+    for expr in base_checks {
+        if !target_checks.contains(expr) {
+            changes.push(SchemaChange::CheckConstraintDropped {
+                table: table.to_string(),
+                expr: expr.clone(),
+            });
+        }
+    }
+    for expr in target_checks {
+        if !base_checks.contains(expr) {
+            changes.push(SchemaChange::CheckConstraintAdded {
+                table: table.to_string(),
+                expr: expr.clone(),
+            });
+        }
+    }
+}
+
+fn diff_views(
+    base_views: &BTreeMap<String, ViewIr>,
+    target_views: &BTreeMap<String, ViewIr>,
+    changes: &mut Vec<SchemaChange>,
+) {
+    for name in base_views.keys() {
+        if !target_views.contains_key(name) {
+            changes.push(SchemaChange::ViewDropped { view: name.clone() });
+        }
+    }
+    for (name, view) in target_views {
+        match base_views.get(name) {
+            None => changes.push(SchemaChange::ViewAdded {
+                view: name.clone(),
+                definition: view.definition.clone(),
+            }),
+            Some(prev) if prev.definition != view.definition => {
+                changes.push(SchemaChange::ViewModified {
+                    view: name.clone(),
+                    definition: view.definition.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn diff_triggers(
+    base_triggers: &BTreeMap<String, TriggerIr>,
+    target_triggers: &BTreeMap<String, TriggerIr>,
+    changes: &mut Vec<SchemaChange>,
+) {
+    for (name, trig) in base_triggers {
+        if !target_triggers.contains_key(name) {
+            changes.push(SchemaChange::TriggerDropped {
+                trigger: name.clone(),
+                table: trig.table.clone(),
+            });
+        }
+    }
+    for (name, trig) in target_triggers {
+        match base_triggers.get(name) {
+            None => changes.push(SchemaChange::TriggerAdded {
+                trigger: name.clone(),
+                table: trig.table.clone(),
+                definition: trig.definition.clone(),
+            }),
+            Some(prev) if prev != trig => changes.push(SchemaChange::TriggerModified {
+                trigger: name.clone(),
+                table: trig.table.clone(),
+                definition: trig.definition.clone(),
+            }),
+            _ => {}
         }
     }
 }

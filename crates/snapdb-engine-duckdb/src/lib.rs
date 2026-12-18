@@ -173,14 +173,17 @@ impl DatabaseEngine for DuckDbEngine {
         &self,
         target_ref: &str,
         table: &TableIr,
-        offset: usize,
+        after_pk: Option<&[snapdb_engine::CanonicalValue]>,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, EngineError> {
         let target = PathBuf::from(target_ref);
         let table = table.clone();
-        tokio::task::spawn_blocking(move || cli::fetch_pk_chunk(&target, &table, offset, limit))
-            .await
-            .map_err(|e| EngineError::Backend(e.to_string()))?
+        let after_owned = after_pk.map(|s| s.to_vec());
+        tokio::task::spawn_blocking(move || {
+            cli::fetch_pk_chunk(&target, &table, after_owned.as_deref(), limit)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
     }
 }
 
@@ -364,6 +367,7 @@ mod tests {
             primary_key: vec!["id".to_string()],
             indexes: BTreeMap::new(),
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
         let rows = cli::decode_json_rows(&[json!({"id": 7, "active": true})], &table);
         assert_eq!(rows.len(), 1);

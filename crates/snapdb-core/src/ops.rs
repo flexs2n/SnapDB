@@ -6,8 +6,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
 use snapdb_diff::{
-    DiffOptions, DiffReport, GuardrailPolicy, RowChange, RowDiffOptions, TableRowDiff,
-    compact_one_line_summary, compute_diff, evaluate_guardrails,
+    DiffOptions, DiffReport, GuardrailPolicy, GuardrailViolation, RowChange, RowDiffOptions,
+    TableRowDiff, compact_one_line_summary, compute_diff, compute_diff_with_schemas,
+    evaluate_guardrails,
 };
 use snapdb_engine::{ConnectionBlocker, DatabaseEngine, SchemaIr, validate_local_dsn};
 use snapdb_engine_duckdb::DuckDbEngine;
@@ -563,11 +564,27 @@ impl SnapDb {
         opts: &DiffOptions,
         guardrail: &GuardrailPolicy,
     ) -> Result<DiffReport, CoreError> {
+        let (report, violations) = self
+            .diff_with_guardrail(base, target, opts, guardrail)
+            .await?;
+        if !violations.is_empty() {
+            return Err(CoreError::DiffGuardrailFailed(violations));
+        }
+        Ok(report)
+    }
+
+    pub async fn diff_with_guardrail(
+        &self,
+        base: Option<&str>,
+        target: Option<&str>,
+        opts: &DiffOptions,
+        guardrail: &GuardrailPolicy,
+    ) -> Result<(DiffReport, Vec<GuardrailViolation>), CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let active = self.active_branch()?;
 
-        let (base_label, base_ref) = match base {
-            Some(name) => self.resolve_ref(name)?,
+        let (base_label, base_ref, base_snap_id) = match base {
+            Some(name) => self.resolve_ref_with_snap_id(name)?,
             None => {
                 if let Some(parent_id) = &active.parent_snapshot {
                     let snap = self
@@ -577,38 +594,48 @@ impl SnapDb {
                     (
                         snap.label.unwrap_or_else(|| snap.snapshot_id.clone()),
                         snap.storage_ref,
+                        Some(snap.snapshot_id),
                     )
                 } else {
                     let base_snap = self
                         .catalog
                         .latest_base_snapshot()?
                         .ok_or_else(|| CoreError::NotFound("base".to_string()))?;
-                    ("base".to_string(), base_snap.storage_ref)
+                    (
+                        "base".to_string(),
+                        base_snap.storage_ref,
+                        Some(base_snap.snapshot_id),
+                    )
                 }
             }
         };
 
-        let (target_label, target_ref) = match target {
-            Some(name) => self.resolve_ref(name)?,
-            None => (active.name.clone(), active.storage_ref.clone()),
+        let (target_label, target_ref, target_snap_id) = match target {
+            Some(name) => self.resolve_ref_with_snap_id(name)?,
+            None => (active.name.clone(), active.storage_ref.clone(), None),
         };
 
-        let report = compute_diff(
+        let base_schema = self
+            .load_schema_cached(base_snap_id.as_deref(), &base_ref)
+            .await?;
+        let target_schema = self
+            .load_schema_cached(target_snap_id.as_deref(), &target_ref)
+            .await?;
+
+        let report = compute_diff_with_schemas(
             self.engine.as_ref(),
             &base_label,
             &target_label,
             &base_ref,
             &target_ref,
+            &base_schema,
+            &target_schema,
             opts,
         )
         .await?;
 
         let violations = evaluate_guardrails(&report, guardrail);
-        if !violations.is_empty() {
-            return Err(CoreError::DiffGuardrailFailed(violations));
-        }
-
-        Ok(report)
+        Ok((report, violations))
     }
 
     pub async fn rewind(
@@ -1491,11 +1518,14 @@ impl SnapDb {
             .ok_or(CoreError::NotFound(branch_id))
     }
 
-    fn resolve_ref(&self, name: &str) -> Result<(String, String), CoreError> {
+    fn resolve_ref_with_snap_id(
+        &self,
+        name: &str,
+    ) -> Result<(String, String, Option<String>), CoreError> {
         if let Ok(normalized) = validate_branch_name(name)
             && let Some(br) = self.catalog.get_branch_by_name(&normalized)?
         {
-            return Ok((br.name, br.storage_ref));
+            return Ok((br.name, br.storage_ref, None));
         }
         let active_branch_id = self.active_branch().ok().map(|b| b.branch_id);
         let snap = match active_branch_id.as_deref() {
@@ -1503,9 +1533,36 @@ impl SnapDb {
             None => self.catalog.find_snapshot(name)?,
         };
         if let Some(snap) = snap {
-            return Ok((snap.label.unwrap_or(snap.snapshot_id), snap.storage_ref));
+            let sid = snap.snapshot_id.clone();
+            return Ok((
+                snap.label.unwrap_or(snap.snapshot_id),
+                snap.storage_ref,
+                Some(sid),
+            ));
         }
         Err(CoreError::NotFound(name.to_string()))
+    }
+
+    async fn load_schema_cached(
+        &self,
+        snapshot_id: Option<&str>,
+        storage_ref: &str,
+    ) -> Result<SchemaIr, CoreError> {
+        if let Some(sid) = snapshot_id
+            && let Some((_, cached_json)) = self.catalog.get_schema_cache(sid)?
+            && let Ok(parsed) = serde_json::from_str::<SchemaIr>(&cached_json)
+        {
+            return Ok(parsed);
+        }
+        let schema = self.engine.introspect_schema(storage_ref).await?;
+        if let Some(sid) = snapshot_id
+            && let Ok(json_str) = serde_json::to_string(&schema)
+        {
+            let _ = self
+                .catalog
+                .save_schema_cache(sid, &schema.blake3_hex(), &json_str);
+        }
+        Ok(schema)
     }
 
     fn bind_worktree_to_branch(&self, branch: &BranchRecord) -> Result<(), CoreError> {
@@ -1554,21 +1611,7 @@ impl SnapDb {
             .create_snapshot(source_storage_ref, &dest_ref)
             .await?;
 
-        let summary_json = if let Some(prev) = self.catalog.latest_base_snapshot()? {
-            compute_diff(
-                self.engine.as_ref(),
-                "base",
-                label.as_deref().unwrap_or(&snap_id),
-                &prev.storage_ref,
-                &receipt.storage_ref,
-                &DiffOptions::default(),
-            )
-            .await
-            .ok()
-            .map(|r| compact_one_line_summary(&r))
-        } else {
-            None
-        };
+        let summary_json = Some(format!("{} bytes", receipt.size_bytes));
 
         let record = SnapshotRecord {
             snapshot_id: snap_id,

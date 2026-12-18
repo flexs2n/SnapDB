@@ -300,11 +300,11 @@ impl DatabaseEngine for PostgresEngine {
         &self,
         target_ref: &str,
         table: &TableIr,
-        offset: usize,
+        after_pk: Option<&[snapdb_engine::CanonicalValue]>,
         limit: usize,
     ) -> Result<Vec<CanonicalRow>, EngineError> {
         let client = self.connect_database(target_ref).await?;
-        introspect::fetch_pk_chunk(&client, table, offset, limit).await
+        introspect::fetch_pk_chunk(&client, table, after_pk, limit).await
     }
 }
 
