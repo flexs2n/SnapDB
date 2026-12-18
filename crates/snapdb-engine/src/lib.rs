@@ -88,6 +88,7 @@ pub trait DatabaseEngine: Send + Sync {
         &self,
         target_ref: &str,
         recovery_ref: &str,
+        force: bool,
     ) -> Result<(), EngineError>;
     async fn swap_from_snapshot(
         &self,

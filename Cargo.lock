@@ -1563,6 +1563,7 @@ name = "snapdb-engine-mysql"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "serde_json",
  "snapdb-cow",
  "snapdb-engine",
  "tokio",

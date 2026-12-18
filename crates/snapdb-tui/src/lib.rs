@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -26,6 +26,7 @@ struct AppState {
     branches: Vec<BranchSummary>,
     snapshots: Vec<LogEntry>,
     diff_text: String,
+    diff_scroll: u16,
     active_pane: ActivePane,
     branch_state: ListState,
     snapshot_state: ListState,
@@ -53,6 +54,7 @@ impl AppState {
             branches,
             snapshots,
             diff_text,
+            diff_scroll: 0,
             active_pane: ActivePane::Branches,
             branch_state,
             snapshot_state,
@@ -65,7 +67,10 @@ impl AppState {
         match self.active_pane {
             ActivePane::Branches => step_list(&mut self.branch_state, self.branches.len(), 1),
             ActivePane::Snapshots => step_list(&mut self.snapshot_state, self.snapshots.len(), 1),
-            ActivePane::Diff => {}
+            ActivePane::Diff => {
+                let max_scroll = self.diff_text.lines().count().saturating_sub(1) as u16;
+                self.diff_scroll = self.diff_scroll.saturating_add(1).min(max_scroll);
+            }
         }
     }
 
@@ -73,7 +78,9 @@ impl AppState {
         match self.active_pane {
             ActivePane::Branches => step_list(&mut self.branch_state, self.branches.len(), -1),
             ActivePane::Snapshots => step_list(&mut self.snapshot_state, self.snapshots.len(), -1),
-            ActivePane::Diff => {}
+            ActivePane::Diff => {
+                self.diff_scroll = self.diff_scroll.saturating_sub(1);
+            }
         }
     }
 
@@ -129,6 +136,7 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
 
         if event::poll(Duration::from_millis(200))?
             && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
         {
             if let Some(target_snap) = app.confirm_rewind.clone() {
                 app.confirm_rewind = None;
@@ -301,6 +309,7 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     let diff_border = pane_border_style(app.active_pane == ActivePane::Diff);
     let diff_widget = Paragraph::new(app.diff_text.as_str())
         .wrap(Wrap { trim: false })
+        .scroll((app.diff_scroll, 0))
         .block(
             Block::default()
                 .borders(Borders::ALL)

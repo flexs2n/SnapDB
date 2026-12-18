@@ -112,34 +112,63 @@ impl MysqlEngine {
         if let Some(p) = &self.password {
             dump.env("MYSQL_PWD", p.as_str());
         }
-        let dump_out = dump
-            .output()
+        dump.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut dump_child = dump
+            .spawn()
             .map_err(|e| EngineError::Backend(format!("failed to invoke mysqldump: {e}")))?;
+        let dump_stdout = dump_child.stdout.take().ok_or_else(|| {
+            EngineError::Backend("failed to capture mysqldump stdout".to_string())
+        })?;
+
+        let mut restore = self.mysql_cmd(Some(target_db));
+        restore
+            .stdin(Stdio::from(dump_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let restore_child = restore
+            .spawn()
+            .map_err(|e| EngineError::Backend(format!("failed to spawn mysql restore: {e}")))?;
+
+        let restore_out = restore_child.wait_with_output()?;
+        let dump_out = dump_child.wait_with_output()?;
         if !dump_out.status.success() {
             return Err(EngineError::Backend(
                 String::from_utf8_lossy(&dump_out.stderr).trim().to_string(),
             ));
         }
-
-        let mut restore = self.mysql_cmd(Some(target_db));
-        restore
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = restore
-            .spawn()
-            .map_err(|e| EngineError::Backend(format!("failed to spawn mysql restore: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(&dump_out.stdout)?;
-        }
-        let res = child.wait_with_output()?;
-        if !res.status.success() {
+        if !restore_out.status.success() {
             return Err(EngineError::Backend(
-                String::from_utf8_lossy(&res.stderr).trim().to_string(),
+                String::from_utf8_lossy(&restore_out.stderr)
+                    .trim()
+                    .to_string(),
             ));
         }
         Ok(())
+    }
+
+    fn kill_connections_blocking(&self, db: &str) -> Result<(), EngineError> {
+        let escaped = db.replace('\'', "''");
+        let sql = format!(
+            "SELECT ID FROM information_schema.processlist WHERE DB = '{escaped}' AND ID <> CONNECTION_ID()"
+        );
+        let out = self.run_sql(None, &sql)?;
+        for line in out.lines() {
+            if let Ok(pid) = line.trim().parse::<u64>() {
+                let _ = self.run_sql(None, &format!("KILL {pid}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn database_size_blocking(&self, db: &str) -> u64 {
+        let escaped = db.replace('\'', "''");
+        let sql = format!(
+            "SELECT COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{escaped}'"
+        );
+        self.run_sql(None, &sql)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
     }
 }
 
@@ -163,10 +192,12 @@ impl DatabaseEngine for MysqlEngine {
         let dst = dest_ref.to_string();
         tokio::task::spawn_blocking(move || {
             this.clone_logical(&src, &dst)?;
+            this.run_sql(Some(&dst), "SELECT 1")?;
+            let size_bytes = this.database_size_blocking(&dst);
             Ok(SnapshotReceipt {
                 storage_ref: dst,
                 blake3_digest: None,
-                size_bytes: 0,
+                size_bytes,
                 verified: true,
             })
         })
@@ -228,13 +259,19 @@ impl DatabaseEngine for MysqlEngine {
         &self,
         target_ref: &str,
         recovery_ref: &str,
+        force: bool,
     ) -> Result<(), EngineError> {
         let this = self.clone();
         let target = target_ref.to_string();
         let recovery = recovery_ref.to_string();
-        tokio::task::spawn_blocking(move || this.clone_logical(&target, &recovery))
-            .await
-            .map_err(|e| EngineError::Backend(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            if force {
+                this.kill_connections_blocking(&target)?;
+            }
+            this.clone_logical(&target, &recovery)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
     }
 
     async fn swap_from_snapshot(
@@ -252,6 +289,9 @@ impl DatabaseEngine for MysqlEngine {
         let target = target_ref.to_string();
         let snap = snapshot_ref.to_string();
         tokio::task::spawn_blocking(move || {
+            if force {
+                this.kill_connections_blocking(&target)?;
+            }
             this.run_sql(
                 None,
                 &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)),
@@ -381,11 +421,11 @@ impl DatabaseEngine for MysqlEngine {
                 String::new()
             };
             let sql = format!(
-                "SELECT {cols} FROM {}{where_clause} ORDER BY {order} LIMIT {limit}",
+                "SELECT JSON_ARRAY({cols}) FROM {}{where_clause} ORDER BY {order} LIMIT {limit}",
                 quote_ident(&tbl.name)
             );
             let out = this.run_sql(Some(&db), &sql)?;
-            Ok(parse_tsv_rows(&out, &tbl))
+            Ok(parse_json_rows(&out, &tbl))
         })
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?
@@ -395,7 +435,7 @@ impl DatabaseEngine for MysqlEngine {
 fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineError> {
     let escaped = db.replace('\'', "''");
     let sql = format!(
-        "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY
+        "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
          FROM information_schema.COLUMNS
          WHERE TABLE_SCHEMA = '{escaped}'
          ORDER BY TABLE_NAME, ORDINAL_POSITION"
@@ -405,14 +445,18 @@ fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineEr
 
     for line in out.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 5 {
+        if parts.len() < 4 {
             continue;
         }
         let table_name = parts[0].to_string();
         let col_name = parts[1].to_string();
         let data_type = parts[2].to_ascii_uppercase();
         let nullable = parts[3].eq_ignore_ascii_case("YES");
-        let is_pk = parts[4].eq_ignore_ascii_case("PRI");
+        let default_expr = parts
+            .get(4)
+            .copied()
+            .filter(|v| !v.is_empty() && *v != "NULL")
+            .map(ToString::to_string);
 
         let entry = tables.entry(table_name.clone()).or_insert_with(|| TableIr {
             name: table_name,
@@ -423,13 +467,27 @@ fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineEr
             check_constraints: Vec::new(),
         });
         entry.columns.push(ColumnIr {
-            name: col_name.clone(),
+            name: col_name,
             sql_type: data_type,
             nullable,
-            default_expr: None,
+            default_expr,
         });
-        if is_pk {
-            entry.primary_key.push(col_name);
+    }
+
+    let pk_sql = format!(
+        "SELECT TABLE_NAME, COLUMN_NAME
+         FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = '{escaped}' AND INDEX_NAME = 'PRIMARY'
+         ORDER BY TABLE_NAME, SEQ_IN_INDEX"
+    );
+    if let Ok(pk_out) = engine.run_sql(None, &pk_sql) {
+        for line in pk_out.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 2
+                && let Some(tbl) = tables.get_mut(parts[0])
+            {
+                tbl.primary_key.push(parts[1].to_string());
+            }
         }
     }
 
@@ -472,22 +530,25 @@ fn mysql_literal(val: &CanonicalValue) -> String {
     }
 }
 
-pub fn parse_tsv_rows(raw: &str, table: &TableIr) -> Vec<CanonicalRow> {
+pub fn parse_json_rows(raw: &str, table: &TableIr) -> Vec<CanonicalRow> {
     raw.lines()
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(line).ok()?;
             let mut values = BTreeMap::new();
             for (idx, col) in table.columns.iter().enumerate() {
-                let val = match fields.get(idx).copied() {
-                    None | Some("NULL") => CanonicalValue::Null,
-                    Some(s) => {
-                        if let Ok(i) = s.parse::<i64>() {
+                let val = match arr.get(idx) {
+                    None | Some(serde_json::Value::Null) => CanonicalValue::Null,
+                    Some(serde_json::Value::Bool(b)) => CanonicalValue::Bool(*b),
+                    Some(serde_json::Value::Number(n)) => {
+                        if let Some(i) = n.as_i64() {
                             CanonicalValue::Int(i)
                         } else {
-                            CanonicalValue::Text(s.to_string())
+                            CanonicalValue::Text(n.to_string())
                         }
                     }
+                    Some(serde_json::Value::String(s)) => CanonicalValue::Text(s.clone()),
+                    Some(other) => CanonicalValue::Text(other.to_string()),
                 };
                 values.insert(col.name.clone(), val);
             }
@@ -496,7 +557,7 @@ pub fn parse_tsv_rows(raw: &str, table: &TableIr) -> Vec<CanonicalRow> {
                 .iter()
                 .map(|pk_col| values.get(pk_col).cloned().unwrap_or(CanonicalValue::Null))
                 .collect();
-            CanonicalRow { pk, values }
+            Some(CanonicalRow { pk, values })
         })
         .collect()
 }
@@ -544,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_mysql_tsv_rows_deterministically() {
+    fn parses_mysql_json_rows_preserving_zip_codes_and_special_chars() {
         let table = TableIr {
             name: "users".to_string(),
             columns: vec![
@@ -555,8 +616,14 @@ mod tests {
                     default_expr: None,
                 },
                 ColumnIr {
-                    name: "email".to_string(),
-                    sql_type: "VARCHAR".to_string(),
+                    name: "zip".to_string(),
+                    sql_type: "VARCHAR(10)".to_string(),
+                    nullable: true,
+                    default_expr: None,
+                },
+                ColumnIr {
+                    name: "note".to_string(),
+                    sql_type: "TEXT".to_string(),
                     nullable: true,
                     default_expr: None,
                 },
@@ -566,9 +633,20 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
         };
-        let rows = parse_tsv_rows("1\ta@example.com\n2\tNULL\n", &table);
+        let rows = parse_json_rows(
+            "[1, \"02138\", \"line1\\n\\tNULL\"]\n[2, null, \"ok\"]\n",
+            &table,
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].pk, vec![CanonicalValue::Int(1)]);
-        assert_eq!(rows[1].values.get("email"), Some(&CanonicalValue::Null));
+        assert_eq!(
+            rows[0].values.get("zip"),
+            Some(&CanonicalValue::Text("02138".to_string()))
+        );
+        assert_eq!(
+            rows[0].values.get("note"),
+            Some(&CanonicalValue::Text("line1\n\tNULL".to_string()))
+        );
+        assert_eq!(rows[1].values.get("zip"), Some(&CanonicalValue::Null));
     }
 }

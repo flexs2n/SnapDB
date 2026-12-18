@@ -72,15 +72,151 @@ fn detect_os_open_handles(db_path: &Path) -> Result<Vec<ConnectionBlocker>, Engi
         if let Err(err) = open_res
             && err.raw_os_error() == Some(32)
         {
-            blockers.push(ConnectionBlocker {
-                pid: 0,
-                application_name: Some(path.display().to_string()),
-                state: Some("open_file_handle".to_string()),
-            });
+            let rm_blockers = query_restart_manager_holders(&path);
+            if rm_blockers.is_empty() {
+                blockers.push(ConnectionBlocker {
+                    pid: 0,
+                    application_name: Some(path.display().to_string()),
+                    state: Some("open_file_handle".to_string()),
+                });
+            } else {
+                blockers.extend(rm_blockers);
+            }
         }
     }
 
     Ok(blockers)
+}
+
+#[cfg(windows)]
+fn query_restart_manager_holders(path: &Path) -> Vec<ConnectionBlocker> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const ERROR_MORE_DATA: u32 = 234;
+    const CCH_RM_SESSION_KEY: usize = 33;
+    const CCH_RM_MAX_APP_NAME: usize = 256;
+    const CCH_RM_MAX_SVC_NAME: usize = 64;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RmUniqueProcess {
+        dw_process_id: u32,
+        process_start_time: FileTime,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RmProcessInfo {
+        process: RmUniqueProcess,
+        str_app_name: [u16; CCH_RM_MAX_APP_NAME],
+        str_service_short_name: [u16; CCH_RM_MAX_SVC_NAME],
+        application_type: u32,
+        app_status: u32,
+        ts_session_id: u32,
+        b_restartable: i32,
+    }
+
+    #[link(name = "rstrtmgr")]
+    unsafe extern "system" {
+        fn RmStartSession(
+            p_session_handle: *mut u32,
+            dw_session_flags: u32,
+            str_session_key: *mut u16,
+        ) -> u32;
+        fn RmRegisterResources(
+            dw_session_handle: u32,
+            n_files: u32,
+            rgs_file_names: *const *const u16,
+            n_applications: u32,
+            rg_applications: *const RmUniqueProcess,
+            n_services: u32,
+            rgs_service_names: *const *const u16,
+        ) -> u32;
+        fn RmGetList(
+            dw_session_handle: u32,
+            pn_proc_info_needed: *mut u32,
+            pn_proc_info: *mut u32,
+            rg_affected_apps: *mut RmProcessInfo,
+            lpdw_reboot_reasons: *mut u32,
+        ) -> u32;
+        fn RmEndSession(dw_session_handle: u32) -> u32;
+    }
+
+    let mut session = 0u32;
+    let mut key = [0u16; CCH_RM_SESSION_KEY];
+    if unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) } != 0 {
+        return Vec::new();
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ptr = wide_path.as_ptr();
+    let mut blockers = Vec::new();
+
+    if unsafe { RmRegisterResources(session, 1, &ptr, 0, std::ptr::null(), 0, std::ptr::null()) }
+        == 0
+    {
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let mut reasons = 0u32;
+        let status = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                std::ptr::null_mut(),
+                &mut reasons,
+            )
+        };
+        if status == ERROR_MORE_DATA && needed > 0 {
+            let mut infos: Vec<RmProcessInfo> =
+                vec![unsafe { std::mem::zeroed() }; needed as usize];
+            count = needed;
+            if unsafe {
+                RmGetList(
+                    session,
+                    &mut needed,
+                    &mut count,
+                    infos.as_mut_ptr(),
+                    &mut reasons,
+                )
+            } == 0
+            {
+                let self_pid = std::process::id();
+                for info in infos.into_iter().take(count as usize) {
+                    if info.process.dw_process_id == self_pid {
+                        continue;
+                    }
+                    let end = info
+                        .str_app_name
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.str_app_name.len());
+                    let app = String::from_utf16_lossy(&info.str_app_name[..end]);
+                    blockers.push(ConnectionBlocker {
+                        pid: u64::from(info.process.dw_process_id),
+                        application_name: if app.is_empty() { None } else { Some(app) },
+                        state: Some("open_file_handle".to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    unsafe {
+        RmEndSession(session);
+    }
+    blockers
 }
 
 #[cfg(target_os = "linux")]

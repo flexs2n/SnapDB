@@ -348,7 +348,7 @@ impl SnapDb {
         let git = resolve_git_context(cwd)?;
         let config = RepoConfig::load(&git.snapdb_dir.join("config.toml"))?;
         let catalog = Catalog::open(&git.snapdb_dir.join("meta.db"))?;
-        let pg_dsn_guard = resolve_runtime_pg_dsn(&config, &git.worktree_root);
+        let pg_dsn_guard = resolve_runtime_pg_dsn(&config, &git);
         let engine = build_engine(
             &config,
             &git,
@@ -1797,15 +1797,28 @@ fn extract_file_url_scheme(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_runtime_pg_dsn(config: &RepoConfig, worktree_root: &Path) -> Option<CredentialGuard> {
+fn resolve_runtime_pg_dsn(config: &RepoConfig, git: &GitContext) -> Option<CredentialGuard> {
     if config.engine != "postgres" && config.engine != "mysql" {
         return None;
     }
     if let Ok(val) = std::env::var(&config.env_var_name) {
         return Some(CredentialGuard::new(val));
     }
-    if let Some(val) = read_dotenv_var(&worktree_root.join(".env"), &config.env_var_name) {
-        return Some(CredentialGuard::new(val));
+    let mut candidate_roots = vec![git.worktree_root.clone()];
+    if let Some(main_root) = git.common_dir.parent()
+        && main_root != git.worktree_root
+    {
+        candidate_roots.push(main_root.to_path_buf());
+    }
+    for root in candidate_roots {
+        if let Some(val) = read_dotenv_var(&root.join(".env"), &config.env_var_name) {
+            return Some(CredentialGuard::new(val));
+        }
+        if let Some(managed) = &config.managed_env_file
+            && let Some(val) = read_dotenv_var(&root.join(managed), &config.env_var_name)
+        {
+            return Some(CredentialGuard::new(val));
+        }
     }
     None
 }

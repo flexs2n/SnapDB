@@ -204,13 +204,11 @@ fn load_columns(db_path: &Path, table: &str) -> Result<Vec<ColumnIr>, EngineErro
 fn load_primary_key(db_path: &Path, table: &str) -> Result<Vec<String>, EngineError> {
     let escaped = table.replace('\'', "''");
     let sql = format!(
-        "SELECT column_name
+        "SELECT constraint_column_names
          FROM duckdb_constraints()
          WHERE schema_name = 'main' AND table_name = '{escaped}' AND constraint_type = 'PRIMARY KEY';"
     );
-    let Ok(rows) = run_duckdb_query(db_path, true, &sql) else {
-        return Ok(Vec::new());
-    };
+    let rows = run_duckdb_query(db_path, true, &sql)?;
     let mut pk = Vec::new();
     for row in rows {
         if let Some(arr) = row.get("constraint_column_names").and_then(Value::as_array) {
@@ -219,8 +217,6 @@ fn load_primary_key(db_path: &Path, table: &str) -> Result<Vec<String>, EngineEr
                     pk.push(col.to_string());
                 }
             }
-        } else if let Some(col) = row.get("column_name").and_then(Value::as_str) {
-            pk.push(col.to_string());
         }
     }
     Ok(pk)

@@ -3,7 +3,7 @@ mod introspect;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use snapdb_cow::{FsCapability, OsCowBackend};
+use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
 use snapdb_engine::{
     BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine, EngineError, SchemaIr,
     SnapshotReceipt, TableIr, validate_local_dsn,
@@ -62,7 +62,10 @@ impl PostgresEngine {
     }
 
     async fn connect_admin(&self) -> Result<Client, EngineError> {
-        self.connect_database("postgres").await
+        match self.connect_database("postgres").await {
+            Ok(client) => Ok(client),
+            Err(_) => self.connect_database("template1").await,
+        }
     }
 
     async fn select_copy_mode(
@@ -158,13 +161,15 @@ impl DatabaseEngine for PostgresEngine {
         dest_ref: &str,
     ) -> Result<SnapshotReceipt, EngineError> {
         let admin = self.connect_admin().await?;
-        let dummy_cap = FsCapability {
-            mount_point: self.probe_dir.clone(),
-            supports_cow: false,
-            method: snapdb_cow::CloneMethod::FallbackCopy,
-        };
+        let fs_cap = OsCowBackend
+            .probe(&self.probe_dir)
+            .unwrap_or_else(|_| FsCapability {
+                mount_point: self.probe_dir.clone(),
+                supports_cow: false,
+                method: snapdb_cow::CloneMethod::FallbackCopy,
+            });
         let _ = self
-            .clone_database(&admin, source_ref, dest_ref, &dummy_cap)
+            .clone_database(&admin, source_ref, dest_ref, &fs_cap)
             .await?;
         let size_bytes = query_database_size(&admin, dest_ref).await.unwrap_or(0);
         self.health_check(dest_ref).await?;
@@ -206,8 +211,12 @@ impl DatabaseEngine for PostgresEngine {
         &self,
         target_ref: &str,
         recovery_ref: &str,
+        force: bool,
     ) -> Result<(), EngineError> {
         let admin = self.connect_admin().await?;
+        if force {
+            terminate_connections(&admin, target_ref).await?;
+        }
         let sql = format!(
             "ALTER DATABASE {} RENAME TO {}",
             quote_ident(target_ref),

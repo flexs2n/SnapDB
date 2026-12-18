@@ -15,6 +15,8 @@ use tokio::sync::{RwLock, watch};
 pub enum ProxyError {
     #[error("proxy refuses to bind to non-loopback address: {0}")]
     NonLoopbackRefused(SocketAddr),
+    #[error("proxy currently supports postgres repositories only (found '{0}')")]
+    UnsupportedEngine(String),
     #[error("invalid active pointer at {path}: {detail}")]
     InvalidPointer { path: PathBuf, detail: String },
     #[error("io error: {0}")]
@@ -59,6 +61,9 @@ pub async fn serve_listener(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), ProxyError> {
     let initial = read_target(&config.active_pointer_path, config.upstream_addr)?;
+    if initial.engine != "postgres" {
+        return Err(ProxyError::UnsupportedEngine(initial.engine));
+    }
     let state = Arc::new(RwLock::new(initial));
     let (gen_tx, gen_rx) = watch::channel(0u64);
 

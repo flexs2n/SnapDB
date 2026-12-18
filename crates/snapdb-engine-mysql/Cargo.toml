@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+serde_json.workspace = true
 snapdb-cow = { path = "../snapdb-cow" }
 snapdb-engine = { path = "../snapdb-engine" }
 tokio.workspace = true

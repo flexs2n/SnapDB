@@ -4,6 +4,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const PG_SSL_REQUEST_CODE: u32 = 80_877_103;
+const PG_GSSENC_REQUEST_CODE: u32 = 80_877_104;
+const PG_CANCEL_REQUEST_CODE: u32 = 80_877_102;
 const PG_PROTOCOL_V3: u32 = 196_608;
 const MAX_STARTUP_PACKET_BYTES: usize = 64 * 1024;
 
@@ -20,9 +22,18 @@ pub async fn rewrite_postgres_startup(
         let total_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let code = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
 
-        if code == PG_SSL_REQUEST_CODE && total_len == 8 {
+        if (code == PG_SSL_REQUEST_CODE || code == PG_GSSENC_REQUEST_CODE) && total_len == 8 {
             client.write_all(b"N").await?;
             continue;
+        }
+
+        if code == PG_CANCEL_REQUEST_CODE && (8..=MAX_STARTUP_PACKET_BYTES).contains(&total_len) {
+            let mut full = Vec::with_capacity(total_len);
+            full.extend_from_slice(&header);
+            let mut rest = vec![0u8; total_len - 8];
+            client.read_exact(&mut rest).await?;
+            full.extend_from_slice(&rest);
+            return Ok(full);
         }
 
         if code != PG_PROTOCOL_V3 || !(8..=MAX_STARTUP_PACKET_BYTES).contains(&total_len) {

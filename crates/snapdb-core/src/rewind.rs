@@ -69,7 +69,7 @@ pub async fn execute_rewind(
 
     catalog.update_op_status(&op_id, "PRESERVING", Some(&recovery_ref), None)?;
     engine
-        .preserve_target(req.target_storage_ref, &recovery_ref)
+        .preserve_target(req.target_storage_ref, &recovery_ref, req.force)
         .await?;
 
     catalog.update_op_status(&op_id, "SWAPPING", Some(&recovery_ref), None)?;

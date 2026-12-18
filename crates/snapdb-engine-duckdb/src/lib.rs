@@ -70,6 +70,7 @@ impl DatabaseEngine for DuckDbEngine {
         &self,
         target_ref: &str,
         recovery_ref: &str,
+        _force: bool,
     ) -> Result<(), EngineError> {
         let target = PathBuf::from(target_ref);
         let recovery = PathBuf::from(recovery_ref);

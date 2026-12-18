@@ -11,7 +11,7 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
     let table_rows = client
         .query(
             "SELECT table_name FROM information_schema.tables
-             WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
              ORDER BY table_name",
             &[],
         )
@@ -25,6 +25,7 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
         let primary_key = load_primary_key(client, &name).await?;
         let indexes = load_indexes(client, &name).await?;
         let foreign_keys = load_foreign_keys(client, &name).await?;
+        let check_constraints = load_check_constraints(client, &name).await?;
         tables.insert(
             name.clone(),
             TableIr {
@@ -33,7 +34,7 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
                 primary_key,
                 indexes,
                 foreign_keys,
-                check_constraints: Vec::new(),
+                check_constraints,
             },
         );
     }
@@ -274,10 +275,20 @@ async fn load_triggers(client: &Client) -> Result<BTreeMap<String, TriggerIr>, E
 async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, EngineError> {
     let rows = client
         .query(
-            "SELECT column_name, data_type, is_nullable, column_default
-             FROM information_schema.columns
-             WHERE table_schema = 'public' AND table_name = $1
-             ORDER BY ordinal_position",
+            "SELECT
+                a.attname,
+                pg_catalog.format_type(a.atttypid, a.atttypmod),
+                NOT a.attnotnull,
+                pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+             WHERE n.nspname = current_schema()
+               AND c.relname = $1
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY a.attnum",
             &[&table],
         )
         .await
@@ -288,12 +299,12 @@ async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, Eng
         .map(|row| {
             let name: String = row.get(0);
             let data_type: String = row.get(1);
-            let nullable: String = row.get(2);
+            let nullable: bool = row.get(2);
             let default_expr: Option<String> = row.get(3);
             ColumnIr {
                 name,
                 sql_type: data_type.to_ascii_uppercase(),
-                nullable: nullable.eq_ignore_ascii_case("YES"),
+                nullable,
                 default_expr,
             }
         })
@@ -308,7 +319,7 @@ async fn load_primary_key(client: &Client, table: &str) -> Result<Vec<String>, E
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
              JOIN pg_class c ON c.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relname = $1 AND i.indisprimary
+             WHERE n.nspname = current_schema() AND c.relname = $1 AND i.indisprimary
              ORDER BY array_position(i.indkey, a.attnum)",
             &[&table],
         )
@@ -330,7 +341,7 @@ async fn load_indexes(
              JOIN pg_namespace n ON n.oid = tc.relnamespace
              JOIN pg_class ic ON ic.oid = i.indexrelid
              JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = ANY(i.indkey)
-             WHERE n.nspname = 'public' AND tc.relname = $1 AND NOT i.indisprimary
+             WHERE n.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary
              ORDER BY ic.relname, array_position(i.indkey, a.attnum)",
             &[&table],
         )
@@ -360,23 +371,24 @@ async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKe
     let rows = client
         .query(
             "SELECT
-                tc.constraint_name,
-                kcu.column_name,
-                ccu.table_name,
-                ccu.column_name,
-                rc.delete_rule,
-                rc.update_rule
-             FROM information_schema.table_constraints tc
-             JOIN information_schema.key_column_usage kcu
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-             JOIN information_schema.constraint_column_usage ccu
-               ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-             JOIN information_schema.referential_constraints rc
-               ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
-             WHERE tc.constraint_type = 'FOREIGN KEY'
-               AND tc.table_schema = 'public'
-               AND tc.table_name = $1
-             ORDER BY tc.constraint_name, kcu.ordinal_position",
+                con.conname,
+                la.attname,
+                ref_tbl.relname,
+                ra.attname,
+                con.confdeltype::text,
+                con.confupdtype::text
+             FROM pg_constraint con
+             JOIN pg_class tbl ON tbl.oid = con.conrelid
+             JOIN pg_namespace n ON n.oid = tbl.relnamespace
+             JOIN pg_class ref_tbl ON ref_tbl.oid = con.confrelid
+             JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS lk(attnum, ord) ON true
+             JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS rk(attnum, ord) ON lk.ord = rk.ord
+             JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = lk.attnum
+             JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = rk.attnum
+             WHERE con.contype = 'f'
+               AND n.nspname = current_schema()
+               AND tbl.relname = $1
+             ORDER BY con.conname, lk.ord",
             &[&table],
         )
         .await
@@ -388,14 +400,14 @@ async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKe
         let col: String = row.get(1);
         let ref_table: String = row.get(2);
         let ref_col: String = row.get(3);
-        let del_rule: String = row.get(4);
-        let upd_rule: String = row.get(5);
+        let del_code: String = row.get(4);
+        let upd_code: String = row.get(5);
         let entry = grouped.entry(cname).or_insert_with(|| ForeignKeyIr {
             columns: Vec::new(),
             ref_table,
             ref_columns: Vec::new(),
-            on_delete: normalize_rule(&del_rule),
-            on_update: normalize_rule(&upd_rule),
+            on_delete: decode_pg_fk_action(&del_code),
+            on_update: decode_pg_fk_action(&upd_code),
         });
         entry.columns.push(col);
         entry.ref_columns.push(ref_col);
@@ -404,12 +416,31 @@ async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKe
     Ok(grouped.into_values().collect())
 }
 
-fn normalize_rule(rule: &str) -> Option<String> {
-    let upper = rule.trim().to_ascii_uppercase();
-    if upper.is_empty() || upper == "NO ACTION" {
-        None
-    } else {
-        Some(upper)
+async fn load_check_constraints(client: &Client, table: &str) -> Result<Vec<String>, EngineError> {
+    let rows = client
+        .query(
+            "SELECT pg_get_constraintdef(con.oid)
+             FROM pg_constraint con
+             JOIN pg_class tbl ON tbl.oid = con.conrelid
+             JOIN pg_namespace n ON n.oid = tbl.relnamespace
+             WHERE con.contype = 'c'
+               AND n.nspname = current_schema()
+               AND tbl.relname = $1
+             ORDER BY con.conname",
+            &[&table],
+        )
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+fn decode_pg_fk_action(code: &str) -> Option<String> {
+    match code.trim() {
+        "c" => Some("CASCADE".to_string()),
+        "r" => Some("RESTRICT".to_string()),
+        "n" => Some("SET NULL".to_string()),
+        "d" => Some("SET DEFAULT".to_string()),
+        _ => None,
     }
 }
 

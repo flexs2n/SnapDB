@@ -73,6 +73,7 @@ impl DatabaseEngine for SqliteEngine {
         &self,
         target_ref: &str,
         recovery_ref: &str,
+        _force: bool,
     ) -> Result<(), EngineError> {
         let target = PathBuf::from(target_ref);
         let recovery = PathBuf::from(recovery_ref);
@@ -387,7 +388,11 @@ mod tests {
         );
 
         engine
-            .preserve_target(&branch.to_string_lossy(), &recovery.to_string_lossy())
+            .preserve_target(
+                &branch.to_string_lossy(),
+                &recovery.to_string_lossy(),
+                false,
+            )
             .await
             .expect("preserve");
         engine
