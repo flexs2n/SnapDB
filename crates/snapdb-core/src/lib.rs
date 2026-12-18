@@ -4,6 +4,7 @@ pub mod error;
 pub mod git;
 pub mod guard;
 pub mod ops;
+pub mod orm;
 pub mod pointers;
 pub mod rewind;
 
@@ -16,6 +17,8 @@ pub use error::{
 pub use guard::{CredentialGuard, ScopeGuard};
 pub use ops::{
     BranchSource, BranchSummary, DoctorCheck, DoctorReport, InitOptions, InitResult, LogEntry,
-    PruneReport, RunOptions, RunResult, SnapDb, StatusReport,
+    PromoteResult, PruneReport, RefreshBaseResult, RewindPreview, RunOptions, RunResult, SnapDb,
+    StatusReport, TableRowsPage,
 };
+pub use orm::{detect_orms, DetectedOrm};
 pub use pointers::ActivePointer;

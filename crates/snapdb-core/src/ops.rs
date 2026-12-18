@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
 use snapdb_diff::{
     compact_one_line_summary, compute_diff, evaluate_guardrails, DiffOptions, DiffReport,
-    GuardrailPolicy,
+    GuardrailPolicy, RowChange, RowDiffOptions, TableRowDiff,
 };
-use snapdb_engine::{validate_local_dsn, DatabaseEngine};
+use snapdb_engine::{validate_local_dsn, ConnectionBlocker, DatabaseEngine, SchemaIr};
 use snapdb_engine_postgres::{
     detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database, PostgresEngine,
 };
@@ -24,6 +24,7 @@ use crate::git::{
     resolve_git_context, uninstall_post_checkout_hook, GitContext,
 };
 use crate::guard::CredentialGuard;
+use crate::orm::{detect_orms, DetectedOrm};
 use crate::pointers::{
     scaffold_agent_instructions, write_active_pointer, write_worktree_env_files, ActivePointer,
 };
@@ -78,6 +79,44 @@ pub struct StatusReport {
     pub cow_method: String,
     pub base_stale: bool,
     pub healthy: Option<bool>,
+    pub detected_orms: Vec<DetectedOrm>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshBaseResult {
+    pub snapshot_id: String,
+    pub source_ref: String,
+    pub migration_hash: Option<String>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteResult {
+    pub source_branch: String,
+    pub target_branch: String,
+    pub promoted_snapshot_id: String,
+    pub pre_promote_snapshot_id: String,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindPreview {
+    pub target_branch: String,
+    pub snapshot_id: String,
+    pub snapshot_label: Option<String>,
+    pub blockers: Vec<ConnectionBlocker>,
+    pub diff: DiffReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableRowsPage {
+    pub table: String,
+    pub base: String,
+    pub target: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub total_changes: usize,
+    pub changes: Vec<RowChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +350,7 @@ impl SnapDb {
             cow_method: branch.cow_method,
             base_stale,
             healthy,
+            detected_orms: detect_orms(&self.git.worktree_root),
         })
     }
 
@@ -568,6 +608,230 @@ impl SnapDb {
             .as_deref()
             .ok_or_else(|| CoreError::NotFound("parent snapshot".to_string()))?;
         self.rewind(Some(parent_id), force).await
+    }
+
+    pub async fn refresh_base(&self, from_active: bool) -> Result<RefreshBaseResult, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let source_ref = if from_active {
+            self.active_branch()?.storage_ref
+        } else {
+            self.resolve_configured_source_ref()?
+        };
+
+        let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
+        let dest_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &snap_id);
+        let receipt = self.engine.create_snapshot(&source_ref, &dest_ref).await?;
+        let migration_hash =
+            compute_migration_hash(&self.git.worktree_root, &self.config.migration_paths);
+
+        let record = SnapshotRecord {
+            snapshot_id: snap_id.clone(),
+            label: Some("base".to_string()),
+            kind: "base".to_string(),
+            branch_id: None,
+            engine: self.config.engine.clone(),
+            storage_ref: receipt.storage_ref,
+            git_commit_sha: self.git.head_sha.clone(),
+            migration_hash: migration_hash.clone(),
+            summary_json: Some("refreshed base snapshot".to_string()),
+            blake3_digest: receipt.blake3_digest,
+            size_bytes: receipt.size_bytes,
+            verified: receipt.verified,
+            created_at: now_epoch_ms(),
+        };
+        self.catalog.insert_snapshot(&record)?;
+
+        Ok(RefreshBaseResult {
+            snapshot_id: snap_id,
+            source_ref,
+            migration_hash,
+            size_bytes: receipt.size_bytes,
+        })
+    }
+
+    pub async fn promote(
+        &self,
+        source_branch_name: Option<&str>,
+        force: bool,
+    ) -> Result<PromoteResult, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let source_branch = match source_branch_name {
+            Some(name) => self
+                .catalog
+                .get_branch_by_name(&sanitize_branch_name(name))?
+                .ok_or_else(|| CoreError::NotFound(name.to_string()))?,
+            None => self.active_branch()?,
+        };
+
+        let target_branch = self
+            .catalog
+            .get_branch_by_name("main")?
+            .or_else(|| {
+                self.catalog
+                    .list_branches()
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|b| b.is_protected))
+            })
+            .ok_or_else(|| CoreError::NotFound("main branch".to_string()))?;
+
+        if source_branch.branch_id == target_branch.branch_id {
+            return Err(CoreError::Usage(
+                "source branch is already the protected target branch".to_string(),
+            ));
+        }
+
+        let pre_promote = self
+            .capture_snapshot_from(
+                &target_branch.storage_ref,
+                Some(&target_branch.branch_id),
+                Some(format!("pre-promote-{}", now_epoch_ms())),
+                "manual",
+            )
+            .await?;
+
+        let promoted = self
+            .capture_snapshot_from(
+                &source_branch.storage_ref,
+                Some(&source_branch.branch_id),
+                Some(format!("promote-{}", source_branch.name)),
+                "manual",
+            )
+            .await?;
+
+        let fs_cap = self.fs_capability()?;
+        let op_id = execute_rewind(
+            &self.git.snapdb_dir,
+            &self.catalog,
+            self.engine.as_ref(),
+            &target_branch.branch_id,
+            &target_branch.storage_ref,
+            &promoted.storage_ref,
+            &fs_cap,
+            force,
+        )
+        .await?;
+
+        Ok(PromoteResult {
+            source_branch: source_branch.name,
+            target_branch: target_branch.name,
+            promoted_snapshot_id: promoted.snapshot_id,
+            pre_promote_snapshot_id: pre_promote.snapshot_id,
+            op_id,
+        })
+    }
+
+    pub async fn rewind_preview(&self, target_label: &str) -> Result<RewindPreview, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        let snap = self
+            .catalog
+            .find_snapshot(target_label)?
+            .ok_or_else(|| CoreError::NotFound(target_label.to_string()))?;
+
+        let blockers = self.engine.active_connections(&branch.storage_ref).await?;
+        let diff = compute_diff(
+            self.engine.as_ref(),
+            &branch.name,
+            snap.label.as_deref().unwrap_or(&snap.snapshot_id),
+            &branch.storage_ref,
+            &snap.storage_ref,
+            &DiffOptions {
+                schema_only: false,
+                table_filter: None,
+                row_opts: RowDiffOptions {
+                    max_diff_rows: self.config.max_diff_rows,
+                    sample_limit: 0,
+                },
+            },
+        )
+        .await?;
+
+        Ok(RewindPreview {
+            target_branch: branch.name,
+            snapshot_id: snap.snapshot_id,
+            snapshot_label: snap.label,
+            blockers,
+            diff,
+        })
+    }
+
+    pub async fn introspect_active_schema(&self) -> Result<SchemaIr, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        Ok(self.engine.introspect_schema(&branch.storage_ref).await?)
+    }
+
+    pub async fn diff_table_rows_page(
+        &self,
+        table: &str,
+        base: Option<&str>,
+        target: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<TableRowsPage, CoreError> {
+        let capped_limit = limit.clamp(1, 50);
+        let sample_limit = offset.saturating_add(capped_limit);
+        let report = self
+            .diff(
+                base,
+                target,
+                &DiffOptions {
+                    schema_only: false,
+                    table_filter: Some(table.to_string()),
+                    row_opts: RowDiffOptions {
+                        max_diff_rows: self.config.max_diff_rows,
+                        sample_limit,
+                    },
+                },
+                &GuardrailPolicy::default(),
+            )
+            .await?;
+
+        let (total_changes, changes) = match report.row_summary.into_iter().next() {
+            Some(TableRowDiff::Diffed {
+                inserted,
+                modified,
+                deleted,
+                sample_changes,
+                ..
+            }) => {
+                let page = sample_changes
+                    .into_iter()
+                    .skip(offset)
+                    .take(capped_limit)
+                    .collect();
+                (inserted + modified + deleted, page)
+            }
+            _ => (0, Vec::new()),
+        };
+
+        Ok(TableRowsPage {
+            table: table.to_string(),
+            base: report.base,
+            target: report.target,
+            offset,
+            limit: capped_limit,
+            total_changes,
+            changes,
+        })
+    }
+
+    fn resolve_configured_source_ref(&self) -> Result<String, CoreError> {
+        if self.config.engine == "postgres" {
+            Ok(self.config.source_ref.clone())
+        } else {
+            let p = Path::new(&self.config.source_ref);
+            if p.is_absolute() {
+                Ok(p.to_string_lossy().into_owned())
+            } else {
+                Ok(self
+                    .git
+                    .worktree_root
+                    .join(p)
+                    .to_string_lossy()
+                    .into_owned())
+            }
+        }
     }
 
     pub async fn recover(&self) -> Result<Vec<String>, CoreError> {

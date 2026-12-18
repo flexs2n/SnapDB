@@ -113,6 +113,15 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    RefreshBase {
+        #[arg(long)]
+        from_active: bool,
+    },
+    Promote {
+        branch: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
     Recover,
     Prune,
     Gc,
@@ -421,6 +430,32 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
             }
             Ok(EXIT_OK)
         }
+        Commands::RefreshBase { from_active } => {
+            let snapdb = SnapDb::open(cwd)?;
+            let res = snapdb.refresh_base(from_active).await?;
+            if as_json {
+                print_json_ok("refresh-base", &res);
+            } else {
+                println!(
+                    "Refreshed base snapshot {} ({} bytes)",
+                    res.snapshot_id, res.size_bytes
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Promote { branch, force } => {
+            let snapdb = SnapDb::open(cwd)?;
+            let res = snapdb.promote(branch.as_deref(), force).await?;
+            if as_json {
+                print_json_ok("promote", &res);
+            } else {
+                println!(
+                    "Promoted '{}' -> '{}' (pre-promote backup: {})",
+                    res.source_branch, res.target_branch, res.pre_promote_snapshot_id
+                );
+            }
+            Ok(EXIT_OK)
+        }
         Commands::Recover => {
             let snapdb = SnapDb::open(cwd)?;
             let recovered = snapdb.recover().await?;
@@ -527,6 +562,8 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Snapshot { .. } => "snapshot",
         Commands::Rewind { .. } => "rewind",
         Commands::Reset { .. } => "reset",
+        Commands::RefreshBase { .. } => "refresh-base",
+        Commands::Promote { .. } => "promote",
         Commands::Recover => "recover",
         Commands::Prune => "prune",
         Commands::Gc => "gc",
