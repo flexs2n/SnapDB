@@ -153,6 +153,12 @@ enum Commands {
         #[arg(long, default_value = "imported")]
         branch: String,
     },
+    Proxy {
+        #[arg(long, default_value_t = 54320)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1:5432")]
+        upstream: String,
+    },
     Completions {
         #[arg(value_enum)]
         shell: Shell,
@@ -638,6 +644,33 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
+        Commands::Proxy { port, upstream } => {
+            let snapdb = SnapDb::open(cwd)?;
+            let upstream_addr: std::net::SocketAddr = upstream
+                .parse()
+                .map_err(|e| CoreError::Usage(format!("invalid upstream address: {e}")))?;
+            let pointer_path = snapdb_core::pointers::active_pointer_path(
+                &snapdb.git.snapdb_dir,
+                &snapdb.git.worktree_id,
+            );
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            eprintln!(
+                "[snapdb] proxy listening on 127.0.0.1:{port} -> {upstream_addr} (watching {})",
+                pointer_path.display()
+            );
+            snapdb_proxy::start_router(
+                snapdb_proxy::ProxyConfig {
+                    listen_port: port,
+                    upstream_addr,
+                    active_pointer_path: pointer_path,
+                    poll_interval: std::time::Duration::from_millis(150),
+                },
+                rx,
+            )
+            .await
+            .map_err(|e| CoreError::Usage(e.to_string()))?;
+            Ok(EXIT_OK)
+        }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "snapdb", &mut std::io::stdout());
@@ -696,6 +729,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Mcp => "mcp",
         Commands::Export { .. } => "export",
         Commands::Import { .. } => "import",
+        Commands::Proxy { .. } => "proxy",
         Commands::Completions { .. } => "completions",
         Commands::InternalHook { .. } => "_hook",
     }

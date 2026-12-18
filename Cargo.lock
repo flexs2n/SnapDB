@@ -1264,6 +1264,7 @@ dependencies = [
  "snapdb-diff",
  "snapdb-engine",
  "snapdb-mcp",
+ "snapdb-proxy",
  "tempfile",
  "tokio",
 ]
@@ -1370,6 +1371,17 @@ dependencies = [
  "serde_json",
  "snapdb-core",
  "snapdb-diff",
+ "tokio",
+]
+
+[[package]]
+name = "snapdb-proxy"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "snapdb-core",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 
