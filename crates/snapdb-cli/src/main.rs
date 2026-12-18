@@ -164,6 +164,7 @@ enum Commands {
         #[command(subcommand)]
         action: CiAction,
     },
+    Ui,
     Completions {
         #[arg(value_enum)]
         shell: Shell,
@@ -716,6 +717,11 @@ async fn dispatch(
                 }
             }
         },
+        Commands::Ui => {
+            let snapdb = SnapDb::open(cwd)?;
+            snapdb_tui::run_tui(&snapdb).await?;
+            Ok(EXIT_OK)
+        }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "snapdb", &mut std::io::stdout());
@@ -776,6 +782,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Import { .. } => "import",
         Commands::Proxy { .. } => "proxy",
         Commands::Ci { .. } => "ci",
+        Commands::Ui => "ui",
         Commands::Completions { .. } => "completions",
         Commands::InternalHook { .. } => "_hook",
     }

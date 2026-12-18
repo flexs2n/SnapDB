@@ -20,6 +20,7 @@ snapdb-diff = { path = "../snapdb-diff" }
 snapdb-engine = { path = "../snapdb-engine" }
 snapdb-mcp = { path = "../snapdb-mcp" }
 snapdb-proxy = { path = "../snapdb-proxy" }
+snapdb-tui = { path = "../snapdb-tui" }
 tempfile.workspace = true
 tokio.workspace = true
 

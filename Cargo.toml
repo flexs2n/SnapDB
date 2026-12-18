@@ -12,6 +12,7 @@ members = [
     "crates/snapdb-anonymize",
     "crates/snapdb-mcp",
     "crates/snapdb-proxy",
+    "crates/snapdb-tui",
     "crates/snapdb-cli",
 ]
 
@@ -26,9 +27,11 @@ async-trait = "0.1"
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
+crossterm = "0.28"
 libc = "0.2"
 miette = { version = "7.5", features = ["fancy"] }
 proptest = "1.6"
+ratatui = "0.29"
 regex = "1.11"
 rusqlite = { version = "0.35", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }

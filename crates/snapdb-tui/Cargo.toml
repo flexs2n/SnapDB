@@ -1,0 +1,11 @@
+[package]
+name = "snapdb-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+ratatui.workspace = true
+snapdb-core = { path = "../snapdb-core" }
