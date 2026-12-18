@@ -21,14 +21,14 @@ pub fn resolve_git_context(cwd: &Path) -> Result<GitContext, CoreError> {
     let top = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
     let common_raw = run_git(cwd, &["rev-parse", "--git-common-dir"])?;
 
-    let worktree_root = fs::canonicalize(Path::new(top.trim()))?;
+    let worktree_root = strip_windows_verbatim(fs::canonicalize(Path::new(top.trim()))?);
     let common_candidate = Path::new(common_raw.trim());
     let common_abs = if common_candidate.is_absolute() {
         common_candidate.to_path_buf()
     } else {
         cwd.join(common_candidate)
     };
-    let common_dir = fs::canonicalize(&common_abs)?;
+    let common_dir = strip_windows_verbatim(fs::canonicalize(&common_abs)?);
     let snapdb_dir = common_dir.join("snapdb");
 
     let worktree_id = compute_worktree_id(&worktree_root);
@@ -46,6 +46,17 @@ pub fn resolve_git_context(cwd: &Path) -> Result<GitContext, CoreError> {
         git_branch,
         head_sha,
     })
+}
+
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
 }
 
 pub fn compute_worktree_id(canonical_path: &Path) -> String {
@@ -66,7 +77,7 @@ pub fn list_active_worktrees(cwd: &Path) -> Result<Vec<PathBuf>, CoreError> {
         if let Some(path_str) = line.strip_prefix("worktree ")
             && let Ok(canon) = fs::canonicalize(path_str.trim())
         {
-            paths.push(canon);
+            paths.push(strip_windows_verbatim(canon));
         }
     }
     Ok(paths)
@@ -118,7 +129,7 @@ pub fn install_post_checkout_hook(
     let cleaned = strip_fenced_block(&existing, HOOK_START, HOOK_END);
     let escaped_bin = snapdb_bin.replace('\\', "/");
     let block = format!(
-        "{HOOK_START}\n\"{escaped_bin}\" _hook post-checkout \"$1\" \"$2\" \"$3\" || echo \"[snapdb] WARNING: database branch switch failed; run 'snapdb doctor'\" >&2\n{HOOK_END}\n"
+        "{HOOK_START}\nSNAPDB_BIN=$(command -v snapdb 2>/dev/null || printf '%s' \"{escaped_bin}\")\n\"$SNAPDB_BIN\" _hook post-checkout \"$1\" \"$2\" \"$3\" || echo \"[snapdb] WARNING: database branch switch failed; run 'snapdb doctor'\" >&2\n{HOOK_END}\n"
     );
 
     let mut updated = cleaned;

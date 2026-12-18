@@ -10,6 +10,8 @@ pub struct RepoConfig {
     pub engine: String,
     pub source_ref: String,
     pub env_var_name: String,
+    #[serde(default)]
+    pub env_url_scheme: Option<String>,
     pub managed_env_file: Option<String>,
     pub max_diff_rows: usize,
     pub retention_auto_snapshots: usize,

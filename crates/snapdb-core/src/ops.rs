@@ -58,6 +58,7 @@ pub struct RunOptions {
     pub args: Vec<String>,
     pub auto_rewind: bool,
     pub ephemeral: bool,
+    pub capture_output: bool,
     pub guardrail: GuardrailPolicy,
 }
 
@@ -154,6 +155,10 @@ pub struct RunResult {
     pub rewound: bool,
     pub diff: Option<DiffReport>,
     pub diff_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stderr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +222,7 @@ impl SnapDb {
         }
         fs::create_dir_all(&git.snapdb_dir)?;
 
-        let (engine_name, source_ref, env_var_name) =
+        let (engine_name, source_ref, env_var_name, env_url_scheme) =
             resolve_init_source(&git.worktree_root, opts.engine, opts.source_ref)?;
         validate_local_dsn(&source_ref)?;
 
@@ -228,6 +233,7 @@ impl SnapDb {
             engine: engine_name.clone(),
             source_ref: sanitize_source_for_config(&engine_name, &source_ref, &git.worktree_root)?,
             env_var_name,
+            env_url_scheme,
             managed_env_file: opts.env_file.clone(),
             max_diff_rows: 100_000,
             retention_auto_snapshots: 10,
@@ -997,6 +1003,7 @@ impl SnapDb {
             return self.run_ephemeral(opts).await;
         }
 
+        let guardrail_active = opts.guardrail.is_active();
         let pre_snap = if opts.auto_rewind {
             Some(
                 self.snapshot(Some(format!("auto-run-{}", now_epoch_ms())), "auto_run")
@@ -1006,13 +1013,38 @@ impl SnapDb {
             None
         };
 
+        let temp_guardrail_snap = if pre_snap.is_none() && guardrail_active {
+            let active = self.active_branch()?;
+            let temp_id = format!("guard_snap_{}", Ulid::new().to_string().to_lowercase());
+            let temp_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &temp_id);
+            let receipt = self
+                .engine
+                .create_snapshot(&active.storage_ref, &temp_ref)
+                .await?;
+            Some(receipt.storage_ref)
+        } else {
+            None
+        };
+
         let (env_key, env_val) = self.env_pair()?;
-        let status = Command::new(&opts.command)
-            .args(&opts.args)
-            .current_dir(&self.git.worktree_root)
-            .env(&env_key, &env_val)
-            .status()?;
-        let exit_code = status.code().unwrap_or(1);
+        let child_res = execute_child_command(
+            &opts.command,
+            &opts.args,
+            &self.git.worktree_root,
+            &env_key,
+            &env_val,
+            opts.capture_output,
+        );
+
+        let (exit_code, stdout, stderr) = match child_res {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(ref temp_ref) = temp_guardrail_snap {
+                    let _ = self.engine.drop_storage(temp_ref).await;
+                }
+                return Err(err);
+            }
+        };
 
         let mut rewound = false;
         let mut diff_report = None;
@@ -1040,6 +1072,25 @@ impl SnapDb {
                     return Err(CoreError::DiffGuardrailFailed(violations));
                 }
             }
+        } else if let Some(temp_ref) = temp_guardrail_snap {
+            let active = self.active_branch()?;
+            let report_res = compute_diff(
+                self.engine.as_ref(),
+                "pre-run",
+                &active.name,
+                &temp_ref,
+                &active.storage_ref,
+                &DiffOptions::default(),
+            )
+            .await;
+            let _ = self.engine.drop_storage(&temp_ref).await;
+            let report = report_res?;
+            let violations = evaluate_guardrails(&report, &opts.guardrail);
+            diff_summary = Some(compact_one_line_summary(&report));
+            diff_report = Some(report);
+            if !violations.is_empty() {
+                return Err(CoreError::DiffGuardrailFailed(violations));
+            }
         }
 
         Ok(RunResult {
@@ -1048,6 +1099,8 @@ impl SnapDb {
             rewound,
             diff: diff_report,
             diff_summary,
+            stdout,
+            stderr,
         })
     }
 
@@ -1076,11 +1129,14 @@ impl SnapDb {
             self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
         )?;
 
-        let status = Command::new(&opts.command)
-            .args(&opts.args)
-            .current_dir(&self.git.worktree_root)
-            .env(&self.config.env_var_name, &env_val)
-            .status();
+        let child_res = execute_child_command(
+            &opts.command,
+            &opts.args,
+            &self.git.worktree_root,
+            &self.config.env_var_name,
+            &env_val,
+            opts.capture_output,
+        );
 
         let report_res = compute_diff(
             self.engine.as_ref(),
@@ -1095,7 +1151,7 @@ impl SnapDb {
         let _ = self.engine.drop_storage(&branch_receipt.storage_ref).await;
         let _ = self.engine.drop_storage(&snap_receipt.storage_ref).await;
 
-        let exit_code = status?.code().unwrap_or(1);
+        let (exit_code, stdout, stderr) = child_res?;
         let report = report_res?;
         let violations = evaluate_guardrails(&report, &opts.guardrail);
         if !violations.is_empty() {
@@ -1109,6 +1165,8 @@ impl SnapDb {
             rewound: false,
             diff: Some(report),
             diff_summary: Some(summary),
+            stdout,
+            stderr,
         })
     }
 
@@ -1640,24 +1698,27 @@ fn resolve_init_source(
     worktree_root: &Path,
     engine_opt: Option<String>,
     source_opt: Option<String>,
-) -> Result<(String, String, String), CoreError> {
+) -> Result<(String, String, String, Option<String>), CoreError> {
     if let Some(src) = source_opt {
         let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&src));
         let env_var = default_env_var(&engine);
+        let scheme = extract_file_url_scheme(&src);
         let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &src);
-        return Ok((engine, resolved, env_var));
+        return Ok((engine, resolved, env_var, scheme));
     }
 
     if let Ok(url) = std::env::var("DATABASE_URL") {
         let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&url));
+        let scheme = extract_file_url_scheme(&url);
         let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &url);
-        return Ok((engine, resolved, "DATABASE_URL".to_string()));
+        return Ok((engine, resolved, "DATABASE_URL".to_string(), scheme));
     }
 
     if let Some(url) = read_dotenv_var(&worktree_root.join(".env"), "DATABASE_URL") {
         let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&url));
+        let scheme = extract_file_url_scheme(&url);
         let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &url);
-        return Ok((engine, resolved, "DATABASE_URL".to_string()));
+        return Ok((engine, resolved, "DATABASE_URL".to_string(), scheme));
     }
 
     if let Some(found) = discover_orm_database_source(worktree_root) {
@@ -1671,6 +1732,7 @@ fn resolve_init_source(
                 "sqlite".to_string(),
                 path.to_string_lossy().into_owned(),
                 "DATABASE_PATH".to_string(),
+                None,
             ));
         }
     }
@@ -1678,6 +1740,18 @@ fn resolve_init_source(
     Err(CoreError::Usage(
         "could not auto-detect database; pass --source <path-or-dsn>".to_string(),
     ))
+}
+
+fn extract_file_url_scheme(raw: &str) -> Option<String> {
+    if raw.starts_with("file:") {
+        Some("file:".to_string())
+    } else if raw.starts_with("sqlite:///") {
+        Some("sqlite:///".to_string())
+    } else if raw.starts_with("sqlite://") {
+        Some("sqlite://".to_string())
+    } else {
+        None
+    }
 }
 
 fn resolve_runtime_pg_dsn(config: &RepoConfig, worktree_root: &Path) -> Option<CredentialGuard> {
@@ -1804,7 +1878,37 @@ fn format_env_value(
         })?;
         Ok(rewrite_mysql_dsn_database(base_dsn, storage_ref)?)
     } else {
-        Ok(storage_ref.to_string())
+        let clean = crate::git::strip_windows_verbatim(PathBuf::from(storage_ref))
+            .to_string_lossy()
+            .into_owned();
+        if let Some(scheme) = &config.env_url_scheme {
+            let normalized = clean.replace('\\', "/");
+            Ok(format!("{scheme}{normalized}"))
+        } else {
+            Ok(clean)
+        }
+    }
+}
+
+fn execute_child_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env_key: &str,
+    env_val: &str,
+    capture_output: bool,
+) -> Result<(i32, Option<String>, Option<String>), CoreError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env(env_key, env_val);
+    if capture_output {
+        let out = cmd.output()?;
+        let code = out.status.code().unwrap_or(1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        Ok((code, Some(stdout), Some(stderr)))
+    } else {
+        let status = cmd.status()?;
+        Ok((status.code().unwrap_or(1), None, None))
     }
 }
 

@@ -37,7 +37,9 @@ pub fn detect_orms(worktree_root: &Path) -> Vec<DetectedOrm> {
     found
 }
 
-pub fn discover_orm_database_source(worktree_root: &Path) -> Option<(String, String, String)> {
+pub fn discover_orm_database_source(
+    worktree_root: &Path,
+) -> Option<(String, String, String, Option<String>)> {
     if let Some(found) = parse_prisma_source(worktree_root) {
         return Some(found);
     }
@@ -50,7 +52,7 @@ pub fn discover_orm_database_source(worktree_root: &Path) -> Option<(String, Str
     None
 }
 
-fn parse_prisma_source(root: &Path) -> Option<(String, String, String)> {
+fn parse_prisma_source(root: &Path) -> Option<(String, String, String, Option<String>)> {
     let schema_path = root.join("prisma/schema.prisma");
     let content = fs::read_to_string(&schema_path).ok()?;
     for line in content.lines() {
@@ -64,6 +66,7 @@ fn parse_prisma_source(root: &Path) -> Option<(String, String, String)> {
                         "sqlite".to_string(),
                         resolved.to_string_lossy().into_owned(),
                         "DATABASE_URL".to_string(),
+                        Some("file:".to_string()),
                     ));
                 }
             }
@@ -72,7 +75,7 @@ fn parse_prisma_source(root: &Path) -> Option<(String, String, String)> {
     None
 }
 
-fn parse_rails_source(root: &Path) -> Option<(String, String, String)> {
+fn parse_rails_source(root: &Path) -> Option<(String, String, String, Option<String>)> {
     let yml_path = root.join("config/database.yml");
     let content = fs::read_to_string(&yml_path).ok()?;
     for line in content.lines() {
@@ -89,6 +92,7 @@ fn parse_rails_source(root: &Path) -> Option<(String, String, String)> {
                         "sqlite".to_string(),
                         resolved.to_string_lossy().into_owned(),
                         "DATABASE_PATH".to_string(),
+                        None,
                     ));
                 }
             }
@@ -97,7 +101,7 @@ fn parse_rails_source(root: &Path) -> Option<(String, String, String)> {
     None
 }
 
-fn parse_drizzle_source(root: &Path) -> Option<(String, String, String)> {
+fn parse_drizzle_source(root: &Path) -> Option<(String, String, String, Option<String>)> {
     for rel in ["drizzle.config.ts", "drizzle.config.js"] {
         let Ok(content) = fs::read_to_string(root.join(rel)) else {
             continue;
@@ -111,6 +115,7 @@ fn parse_drizzle_source(root: &Path) -> Option<(String, String, String)> {
                     .trim_end_matches(',')
                     .trim_matches('"')
                     .trim_matches('\'');
+                let scheme = rhs.starts_with("file:").then(|| "file:".to_string());
                 let stripped = rhs.strip_prefix("file:").unwrap_or(rhs);
                 let resolved = root.join(stripped);
                 if resolved.exists() {
@@ -118,6 +123,7 @@ fn parse_drizzle_source(root: &Path) -> Option<(String, String, String)> {
                         "sqlite".to_string(),
                         resolved.to_string_lossy().into_owned(),
                         "DATABASE_URL".to_string(),
+                        scheme,
                     ));
                 }
             }
@@ -142,10 +148,11 @@ mod tests {
         )
         .expect("schema");
 
-        let (engine, path, env_var) =
+        let (engine, path, env_var, scheme) =
             discover_orm_database_source(dir.path()).expect("prisma source");
         assert_eq!(engine, "sqlite");
         assert!(path.ends_with("dev.db"));
         assert_eq!(env_var, "DATABASE_URL");
+        assert_eq!(scheme.as_deref(), Some("file:"));
     }
 }

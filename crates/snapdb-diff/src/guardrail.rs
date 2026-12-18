@@ -9,6 +9,12 @@ pub struct GuardrailPolicy {
     pub fail_on_schema_drift: bool,
 }
 
+impl GuardrailPolicy {
+    pub fn is_active(&self) -> bool {
+        self.fail_on_destructive || self.max_deletes.is_some() || self.fail_on_schema_drift
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailViolation {
     pub rule: String,

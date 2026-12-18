@@ -18,15 +18,31 @@ use snapdb_diff::{
 use crate::output::{print_error, print_json_ok};
 
 #[derive(Parser)]
-#[command(name = "snapdb", version, about = "Git for your local database")]
+#[command(
+    name = "snapdb",
+    version,
+    about = "Git for your local database: instant CoW branching, diffing, and crash-safe rewind"
+)]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Emit machine-readable JSON envelope on stdout"
+    )]
     json: bool,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Path to target Git repository or worktree"
+    )]
     repo: Option<PathBuf>,
 
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Append structured NDJSON lifecycle events to this file"
+    )]
     events_file: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -35,146 +51,265 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(about = "Initialize SnapDB in this Git repository and capture the base snapshot")]
     Init {
-        #[arg(long)]
+        #[arg(long, help = "Database engine (sqlite, postgres, duckdb, mysql)")]
         engine: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Source database path or local connection URL")]
         source: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Also sync managed DATABASE_URL block into this env file (e.g. .env.local)"
+        )]
         env_file: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Scaffold AGENTS.md and .mcp.json for AI coding agents")]
         agent: bool,
-        #[arg(long)]
+        #[arg(long, help = "Skip installing the Git post-checkout hook")]
         no_hook: bool,
     },
+    #[command(
+        about = "Run a command against the active or an ephemeral DB branch with optional guardrails"
+    )]
     Run {
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Snapshot before running and automatically rewind on non-zero exit or guardrail failure"
+        )]
         auto_rewind: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Run against a throwaway CoW clone, report the diff, and discard all changes"
+        )]
         ephemeral: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fail with exit code 6 if destructive schema or data changes occur"
+        )]
         fail_on_destructive: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fail with exit code 6 if any table deletes more than N rows"
+        )]
         max_deletes: Option<usize>,
-        #[arg(long)]
+        #[arg(long, help = "Fail with exit code 6 if any schema change is detected")]
         fail_on_schema_drift: bool,
-        #[arg(required = true, trailing_var_arg = true)]
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            help = "Command and arguments to execute after '--'"
+        )]
         cmd: Vec<String>,
     },
+    #[command(about = "Create a new DB branch (or 'snapdb branch delete <name>' / '-D <name>')")]
     Branch {
+        #[arg(help = "New branch name, or 'delete' when deleting a branch")]
         name: String,
+        #[arg(help = "Branch name to delete when using 'snapdb branch delete <name>'")]
         target: Option<String>,
-        #[arg(long, short = 'D')]
+        #[arg(long, short = 'D', help = "Delete the specified DB branch")]
         delete: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Force deletion even if protected or connections are active"
+        )]
         force: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fork from a specific branch name, snapshot label, or snapshot ID"
+        )]
         from: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fork from the current DB state of another Git worktree path"
+        )]
         from_worktree: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Create the branch without switching the current worktree to it"
+        )]
         no_switch: bool,
     },
+    #[command(about = "Switch the current worktree to an existing DB branch")]
     Switch {
+        #[arg(help = "Target DB branch name")]
         name: String,
     },
+    #[command(about = "List all DB branches, engines, CoW methods, and worktree bindings")]
     List,
+    #[command(about = "Show active worktree, Git/DB branch binding, and staleness status")]
     Status {
-        #[arg(long)]
+        #[arg(long, help = "Run an active database health check")]
         verify: bool,
     },
+    #[command(about = "Show snapshot history for the active DB branch")]
     Log {
-        #[arg(long, default_value_t = 20)]
+        #[arg(
+            long,
+            default_value_t = 20,
+            help = "Maximum number of snapshots to display"
+        )]
         limit: usize,
     },
+    #[command(
+        about = "Print the active branch DATABASE_URL / DATABASE_PATH in shell, dotenv, or JSON format"
+    )]
     Env {
-        #[arg(long, value_enum, default_value_t = EnvFormat::Sh)]
+        #[arg(long, value_enum, default_value_t = EnvFormat::Sh, help = "Output format (sh, dotenv, json)")]
         format: EnvFormat,
     },
+    #[command(about = "Compare schema and row deltas between two snapshots or branches")]
     Diff {
+        #[arg(help = "Base snapshot/branch (defaults to active branch parent)")]
         base: Option<String>,
+        #[arg(help = "Target snapshot/branch (defaults to active branch)")]
         target: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Compare schema only and skip row-level diffing")]
         schema_only: bool,
-        #[arg(long)]
+        #[arg(long, help = "Filter diff output to a single table")]
         table: Option<String>,
-        #[arg(long, default_value_t = 25)]
+        #[arg(
+            long,
+            default_value_t = 25,
+            help = "Maximum sample row changes per table"
+        )]
         limit: usize,
-        #[arg(long)]
+        #[arg(long, help = "Render diff as GitHub-flavored Markdown")]
         markdown: bool,
-        #[arg(long)]
+        #[arg(long, help = "Emit best-effort SQL DDL patch statements")]
         sql: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fail with exit code 6 if destructive changes are detected"
+        )]
         fail_on_destructive: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fail with exit code 6 if any table deletes more than N rows"
+        )]
         max_deletes: Option<usize>,
-        #[arg(long)]
+        #[arg(long, help = "Fail with exit code 6 if any schema change is detected")]
         fail_on_schema_drift: bool,
     },
+    #[command(
+        about = "Capture a point-in-time snapshot (or 'snapdb snapshot delete <id-or-label>')"
+    )]
     Snapshot {
+        #[arg(help = "Optional snapshot label, or 'delete' when deleting a snapshot")]
         label: Option<String>,
+        #[arg(
+            help = "Snapshot ID or label to delete when using 'snapdb snapshot delete <target>'"
+        )]
         target: Option<String>,
-        #[arg(long, short = 'D')]
+        #[arg(long, short = 'D', help = "Delete the specified snapshot")]
         delete: bool,
     },
+    #[command(about = "Rewind the active DB branch to a snapshot with crash-safe journaling")]
     Rewind {
+        #[arg(help = "Snapshot label or ID (defaults to latest snapshot on active branch)")]
         label: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Bypass active-connection blocker checks")]
         force: bool,
     },
+    #[command(about = "Reset the active DB branch back to its parent snapshot")]
     Reset {
-        #[arg(long)]
+        #[arg(long, help = "Bypass active-connection blocker checks")]
         force: bool,
     },
+    #[command(about = "Capture a new base snapshot from the configured source or active branch")]
     RefreshBase {
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Capture the new base snapshot from the currently active DB branch"
+        )]
         from_active: bool,
     },
+    #[command(
+        about = "Promote a feature DB branch into the protected main branch with automatic backup"
+    )]
     Promote {
+        #[arg(help = "Source branch to promote (defaults to active branch)")]
         branch: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Bypass active-connection blocker checks on target branch"
+        )]
         force: bool,
     },
+    #[command(about = "Recover from an interrupted rewind operation recorded in the journal")]
     Recover,
+    #[command(
+        about = "Remove stale worktrees and orphaned DB branches whose Git branch was deleted"
+    )]
     Prune,
+    #[command(about = "Garbage-collect expired auto-snapshots and compact catalog metadata")]
     Gc,
+    #[command(about = "Install or uninstall the Git post-checkout auto-branching hook")]
     Hook {
         #[command(subcommand)]
         action: HookAction,
     },
+    #[command(about = "Diagnose repository, CoW, hook, and active database health")]
     Doctor {
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Automatically repair detected issues (e.g. reinstall hook, recover journal)"
+        )]
         fix: bool,
     },
+    #[command(about = "Start the local stdio Model Context Protocol (MCP) server for AI agents")]
     Mcp,
+    #[command(
+        about = "Export a PII-anonymized, BLAKE3-verified .snap archive of the active branch"
+    )]
     Export {
-        #[arg(long)]
+        #[arg(long, help = "Destination .snap archive path")]
         output: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "YAML anonymization policy file")]
         policy: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Explicitly export without anonymization")]
         no_anonymize: bool,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Allow export to proceed even if PII scanner reports warnings"
+        )]
         allow_pii_warnings: bool,
     },
+    #[command(about = "Import and verify a .snap archive into a new DB branch")]
     Import {
+        #[arg(help = "Path to .snap archive file")]
         file: PathBuf,
-        #[arg(long, default_value = "imported")]
+        #[arg(
+            long,
+            default_value = "imported",
+            help = "Name of the DB branch to create"
+        )]
         branch: String,
     },
+    #[command(about = "Run a local loopback PostgreSQL router that tracks active branch switches")]
     Proxy {
-        #[arg(long, default_value_t = 54320)]
+        #[arg(
+            long,
+            default_value_t = 54320,
+            help = "Localhost TCP port to listen on"
+        )]
         port: u16,
-        #[arg(long, default_value = "127.0.0.1:5432")]
+        #[arg(
+            long,
+            default_value = "127.0.0.1:5432",
+            help = "Localhost upstream PostgreSQL address"
+        )]
         upstream: String,
     },
+    #[command(about = "Run parallel isolated database test workers for CI")]
     Ci {
         #[command(subcommand)]
         action: CiAction,
     },
+    #[command(about = "Launch the interactive terminal UI (requires a TTY)")]
     Ui,
+    #[command(about = "Generate shell completion scripts for bash, zsh, fish, or powershell")]
     Completions {
-        #[arg(value_enum)]
+        #[arg(value_enum, help = "Target shell")]
         shell: Shell,
     },
     #[command(name = "_hook", hide = true)]
@@ -186,16 +321,27 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum HookAction {
+    #[command(about = "Install the fenced post-checkout Git hook")]
     Install,
+    #[command(about = "Remove the fenced post-checkout Git hook")]
     Uninstall,
 }
 
 #[derive(Subcommand)]
 enum CiAction {
+    #[command(about = "Spawn N isolated DB clones and execute a test command across all workers")]
     Run {
-        #[arg(long, default_value_t = 4)]
+        #[arg(
+            long,
+            default_value_t = 4,
+            help = "Number of parallel worker databases"
+        )]
         workers: usize,
-        #[arg(required = true, trailing_var_arg = true)]
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            help = "Command and arguments to run in each worker"
+        )]
         cmd: Vec<String>,
     },
 }
@@ -296,6 +442,7 @@ async fn dispatch(
                     args: args.to_vec(),
                     auto_rewind,
                     ephemeral,
+                    capture_output: as_json,
                     guardrail: GuardrailPolicy {
                         fail_on_destructive,
                         max_deletes,
@@ -401,8 +548,12 @@ async fn dispatch(
             if as_json {
                 print_json_ok("status", &report);
             } else {
+                let health_suffix = match report.healthy {
+                    Some(h) => format!(" healthy={h}"),
+                    None => String::new(),
+                };
                 println!(
-                    "worktree={} git={} db={} engine={} cow={} base_stale={}",
+                    "worktree={} git={} db={} engine={} cow={} base_stale={}{health_suffix}",
                     report.worktree_id,
                     report.git_branch.as_deref().unwrap_or("detached"),
                     report.db_branch,
@@ -663,7 +814,11 @@ async fn dispatch(
                     println!("[FIX] {applied}");
                 }
             }
-            Ok(EXIT_OK)
+            if report.ok {
+                Ok(EXIT_OK)
+            } else {
+                Ok(EXIT_RUNTIME_ERR)
+            }
         }
         Commands::Mcp => {
             snapdb_mcp::serve_stdio(cwd.to_path_buf()).await?;
