@@ -543,6 +543,41 @@ impl Catalog {
             .map_err(|e| CoreError::Catalog(e.to_string()))
     }
 
+    pub fn save_schema_cache(
+        &self,
+        branch_id: &str,
+        schema_blake3: &str,
+        schema_ir_json: &str,
+    ) -> Result<(), CoreError> {
+        let now = now_epoch_ms();
+        self.conn
+            .execute(
+                "INSERT INTO schema_cache (branch_id, schema_blake3, schema_ir_json, captured_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(branch_id) DO UPDATE SET
+                   schema_blake3 = excluded.schema_blake3,
+                   schema_ir_json = excluded.schema_ir_json,
+                   captured_at = excluded.captured_at",
+                params![branch_id, schema_blake3, schema_ir_json, now],
+            )
+            .map_err(|e| CoreError::Catalog(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_schema_cache(
+        &self,
+        branch_id: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT schema_blake3, schema_ir_json FROM schema_cache WHERE branch_id = ?1",
+                params![branch_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Catalog(e.to_string()))
+    }
+
     pub fn vacuum(&self) -> Result<(), CoreError> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")

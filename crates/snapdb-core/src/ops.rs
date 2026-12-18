@@ -28,7 +28,7 @@ use crate::git::{
     resolve_git_context, uninstall_post_checkout_hook, GitContext,
 };
 use crate::guard::CredentialGuard;
-use crate::orm::{detect_orms, DetectedOrm};
+use crate::orm::{detect_orms, discover_orm_database_source, DetectedOrm};
 use crate::pointers::{
     scaffold_agent_instructions, write_active_pointer, write_worktree_env_files, ActivePointer,
 };
@@ -130,6 +130,7 @@ pub struct BranchSummary {
     pub engine: String,
     pub cow_method: String,
     pub storage_ref: String,
+    pub size_bytes: u64,
     pub active_worktrees: Vec<String>,
     pub is_protected: bool,
 }
@@ -397,6 +398,7 @@ impl SnapDb {
                     name: b.name,
                     engine: b.engine,
                     cow_method: b.cow_method,
+                    size_bytes: fs::metadata(&b.storage_ref).map(|m| m.len()).unwrap_or(0),
                     storage_ref: b.storage_ref,
                     active_worktrees,
                     is_protected: b.is_protected,
@@ -784,7 +786,13 @@ impl SnapDb {
     pub async fn introspect_active_schema(&self) -> Result<SchemaIr, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let branch = self.active_branch()?;
-        Ok(self.engine.introspect_schema(&branch.storage_ref).await?)
+        let schema = self.engine.introspect_schema(&branch.storage_ref).await?;
+        if let Ok(json_str) = serde_json::to_string(&schema) {
+            let _ = self
+                .catalog
+                .save_schema_cache(&branch.branch_id, &schema.blake3_hex(), &json_str);
+        }
+        Ok(schema)
     }
 
     pub fn active_storage_ref(&self) -> Result<(String, String), CoreError> {
@@ -1504,6 +1512,10 @@ fn resolve_init_source(
         let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&url));
         let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &url);
         return Ok((engine, resolved, "DATABASE_URL".to_string()));
+    }
+
+    if let Some(found) = discover_orm_database_source(worktree_root) {
+        return Ok(found);
     }
 
     for candidate in ["dev.db", "app.db", "dev.sqlite", "prisma/dev.db"] {

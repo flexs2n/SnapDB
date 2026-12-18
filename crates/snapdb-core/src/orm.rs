@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,11 +12,7 @@ pub struct DetectedOrm {
 
 pub fn detect_orms(worktree_root: &Path) -> Vec<DetectedOrm> {
     let candidates = [
-        (
-            "prisma",
-            "prisma/schema.prisma",
-            "npx prisma migrate dev",
-        ),
+        ("prisma", "prisma/schema.prisma", "npx prisma migrate dev"),
         ("drizzle", "drizzle.config.ts", "npx drizzle-kit push"),
         ("drizzle", "drizzle.config.js", "npx drizzle-kit push"),
         ("alembic", "alembic.ini", "alembic upgrade head"),
@@ -38,4 +35,114 @@ pub fn detect_orms(worktree_root: &Path) -> Vec<DetectedOrm> {
         }
     }
     found
+}
+
+pub fn discover_orm_database_source(worktree_root: &Path) -> Option<(String, String, String)> {
+    if let Some(found) = parse_prisma_source(worktree_root) {
+        return Some(found);
+    }
+    if let Some(found) = parse_rails_source(worktree_root) {
+        return Some(found);
+    }
+    if let Some(found) = parse_drizzle_source(worktree_root) {
+        return Some(found);
+    }
+    None
+}
+
+fn parse_prisma_source(root: &Path) -> Option<(String, String, String)> {
+    let schema_path = root.join("prisma/schema.prisma");
+    let content = fs::read_to_string(&schema_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("url") && trimmed.contains('=') {
+            let rhs = trimmed.split_once('=')?.1.trim().trim_matches('"');
+            if let Some(rel) = rhs.strip_prefix("file:") {
+                let resolved = root.join("prisma").join(rel);
+                if resolved.exists() {
+                    return Some((
+                        "sqlite".to_string(),
+                        resolved.to_string_lossy().into_owned(),
+                        "DATABASE_URL".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_rails_source(root: &Path) -> Option<(String, String, String)> {
+    let yml_path = root.join("config/database.yml");
+    let content = fs::read_to_string(&yml_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("database:") {
+            let candidate = rest.trim().trim_matches('"').trim_matches('\'');
+            if candidate.ends_with(".sqlite3") || candidate.ends_with(".sqlite") || candidate.ends_with(".db") {
+                let resolved = root.join(candidate);
+                if resolved.exists() {
+                    return Some((
+                        "sqlite".to_string(),
+                        resolved.to_string_lossy().into_owned(),
+                        "DATABASE_PATH".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_drizzle_source(root: &Path) -> Option<(String, String, String)> {
+    for rel in ["drizzle.config.ts", "drizzle.config.js"] {
+        let Ok(content) = fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("url:") {
+                let rhs = trimmed
+                    .strip_prefix("url:")?
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                let stripped = rhs.strip_prefix("file:").unwrap_or(rhs);
+                let resolved = root.join(stripped);
+                if resolved.exists() {
+                    return Some((
+                        "sqlite".to_string(),
+                        resolved.to_string_lossy().into_owned(),
+                        "DATABASE_URL".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn discovers_sqlite_path_from_prisma_and_rails_configs() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("prisma")).expect("mkdir");
+        fs::write(dir.path().join("prisma/dev.db"), b"sqlite").expect("db");
+        fs::write(
+            dir.path().join("prisma/schema.prisma"),
+            "datasource db {\n  provider = \"sqlite\"\n  url = \"file:./dev.db\"\n}\n",
+        )
+        .expect("schema");
+
+        let (engine, path, env_var) =
+            discover_orm_database_source(dir.path()).expect("prisma source");
+        assert_eq!(engine, "sqlite");
+        assert!(path.ends_with("dev.db"));
+        assert_eq!(env_var, "DATABASE_URL");
+    }
 }
