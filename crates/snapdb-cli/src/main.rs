@@ -138,6 +138,21 @@ enum Commands {
         fix: bool,
     },
     Mcp,
+    Export {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        no_anonymize: bool,
+        #[arg(long)]
+        allow_pii_warnings: bool,
+    },
+    Import {
+        file: PathBuf,
+        #[arg(long, default_value = "imported")]
+        branch: String,
+    },
     Completions {
         #[arg(value_enum)]
         shell: Shell,
@@ -558,6 +573,71 @@ async fn dispatch(
             snapdb_mcp::serve_stdio(cwd.clone()).await?;
             Ok(EXIT_OK)
         }
+        Commands::Export {
+            output,
+            policy,
+            no_anonymize,
+            allow_pii_warnings,
+        } => {
+            let snapdb = SnapDb::open(cwd)?;
+            if snapdb.config.engine != "sqlite" {
+                return Err(CoreError::Usage(
+                    "snapdb export currently supports sqlite branches".to_string(),
+                ));
+            }
+            let (_, storage_ref) = snapdb.active_storage_ref()?;
+            let report = snapdb_anonymize::export_sqlite_bundle(
+                std::path::Path::new(&storage_ref),
+                &output,
+                policy.as_deref(),
+                no_anonymize,
+                allow_pii_warnings,
+            )
+            .map_err(|e| CoreError::Usage(e.to_string()))?;
+            let _ = events.emit(
+                "bundle.exported",
+                &snapdb.git.worktree_id,
+                json!({ "output": report.output_path, "anonymized": report.manifest.anonymized }),
+            );
+            if as_json {
+                print_json_ok("export", &report);
+            } else {
+                println!(
+                    "Exported {} (anonymized={}, bytes={})",
+                    report.output_path, report.manifest.anonymized, report.manifest.size_bytes
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Import { file, branch } => {
+            let snapdb = SnapDb::open(cwd)?;
+            let scratch = tempfile::tempdir()?;
+            let staged = scratch.path().join("imported.sqlite");
+            let manifest = snapdb_anonymize::import_sqlite_bundle(&file, &staged)
+                .map_err(|e| CoreError::Usage(e.to_string()))?;
+            let imported_branch = snapdb
+                .import_snapshot_into_branch(&staged, &branch, None)
+                .await?;
+            let _ = events.emit(
+                "bundle.imported",
+                &snapdb.git.worktree_id,
+                json!({ "branch": imported_branch.name, "blake3": manifest.blake3_digest }),
+            );
+            if as_json {
+                print_json_ok(
+                    "import",
+                    &json!({ "branch": imported_branch, "manifest": manifest }),
+                );
+            } else {
+                println!(
+                    "Imported '{}' into DB branch '{}' (verified blake3={})",
+                    file.display(),
+                    imported_branch.name,
+                    &manifest.blake3_digest[..12]
+                );
+            }
+            Ok(EXIT_OK)
+        }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "snapdb", &mut std::io::stdout());
@@ -614,6 +694,8 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Hook { .. } => "hook",
         Commands::Doctor { .. } => "doctor",
         Commands::Mcp => "mcp",
+        Commands::Export { .. } => "export",
+        Commands::Import { .. } => "import",
         Commands::Completions { .. } => "completions",
         Commands::InternalHook { .. } => "_hook",
     }

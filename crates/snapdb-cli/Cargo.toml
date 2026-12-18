@@ -14,10 +14,12 @@ clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+snapdb-anonymize = { path = "../snapdb-anonymize" }
 snapdb-core = { path = "../snapdb-core" }
 snapdb-diff = { path = "../snapdb-diff" }
 snapdb-engine = { path = "../snapdb-engine" }
 snapdb-mcp = { path = "../snapdb-mcp" }
+tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

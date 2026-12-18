@@ -762,6 +762,35 @@ impl SnapDb {
         Ok(self.engine.introspect_schema(&branch.storage_ref).await?)
     }
 
+    pub fn active_storage_ref(&self) -> Result<(String, String), CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        Ok((branch.name, branch.storage_ref))
+    }
+
+    pub async fn import_snapshot_into_branch(
+        &self,
+        imported_file: &Path,
+        branch_name: &str,
+        label: Option<String>,
+    ) -> Result<BranchRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let snap = self
+            .capture_snapshot_from(
+                &imported_file.to_string_lossy(),
+                None,
+                label.or_else(|| Some(format!("import-{branch_name}"))),
+                "manual",
+            )
+            .await?;
+        self.create_branch(
+            branch_name,
+            BranchSource::SnapshotOrBranch(snap.snapshot_id),
+            true,
+        )
+        .await
+    }
+
     pub async fn diff_table_rows_page(
         &self,
         table: &str,

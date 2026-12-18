@@ -8,6 +8,7 @@ members = [
     "crates/snapdb-engine-duckdb",
     "crates/snapdb-diff",
     "crates/snapdb-core",
+    "crates/snapdb-anonymize",
     "crates/snapdb-mcp",
     "crates/snapdb-cli",
 ]
@@ -26,9 +27,12 @@ clap_complete = "4.5"
 libc = "0.2"
 miette = { version = "7.5", features = ["fancy"] }
 proptest = "1.6"
+regex = "1.11"
 rusqlite = { version = "0.35", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
+tar = "0.4"
 tempfile = "3.19"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "time"] }
@@ -38,6 +42,7 @@ ulid = "1.2"
 url = "2.5"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 zeroize = { version = "1.8", features = ["derive"] }
+zstd = "0.13"
 
 [profile.release]
 opt-level = 3
