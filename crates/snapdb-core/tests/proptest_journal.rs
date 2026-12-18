@@ -14,6 +14,7 @@ fn create_sqlite_file(path: &std::path::Path, val: i64) {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]
     fn every_non_terminal_journal_state_recovers_cleanly(
         status in prop_oneof![

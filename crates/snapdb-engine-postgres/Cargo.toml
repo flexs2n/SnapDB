@@ -13,3 +13,7 @@ tokio.workspace = true
 tokio-postgres.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ulid.workspace = true

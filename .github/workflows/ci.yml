@@ -34,6 +34,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace test suite
         run: cargo test --locked --workspace
+      - name: Run crash-recovery failpoint test
+        run: cargo test --locked -p snapdb-cli --features failpoints --test crash_recovery
 
   postgres-integration:
     name: PostgreSQL 18 Integration
@@ -59,7 +61,7 @@ jobs:
       - name: Test PostgreSQL adapter
         env:
           SNAPDB_TEST_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-        run: cargo test --locked -p snapdb-engine-postgres
+        run: cargo test --locked -p snapdb-engine-postgres -- --nocapture
 
   security-audit:
     name: Supply-Chain Audit

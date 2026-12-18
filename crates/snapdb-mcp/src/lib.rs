@@ -285,3 +285,81 @@ fn tool_error_response(id: Value, err: &CoreError) -> JsonRpcResponse {
 fn to_value_result<T: serde::Serialize>(val: &T) -> Result<Value, CoreError> {
     serde_json::to_value(val).map_err(|e| CoreError::Usage(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handles_initialize_tools_resources_and_errors() {
+        let repo = Path::new(".");
+
+        let init = handle_request(
+            repo,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "initialize".to_string(),
+                params: None,
+            },
+        )
+        .await
+        .expect("init response");
+        assert!(init.error.is_none());
+        assert_eq!(
+            init.result.as_ref().expect("res")["serverInfo"]["name"],
+            json!("snapdb")
+        );
+
+        let tools = handle_request(
+            repo,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(2)),
+                method: "tools/list".to_string(),
+                params: None,
+            },
+        )
+        .await
+        .expect("tools response");
+        assert_eq!(
+            tools.result.expect("res")["tools"]
+                .as_array()
+                .expect("arr")
+                .len(),
+            7
+        );
+
+        let resources = handle_request(
+            repo,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(3)),
+                method: "resources/list".to_string(),
+                params: None,
+            },
+        )
+        .await
+        .expect("resources response");
+        assert_eq!(
+            resources.result.expect("res")["resources"]
+                .as_array()
+                .expect("arr")
+                .len(),
+            3
+        );
+
+        let unknown = handle_request(
+            repo,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(4)),
+                method: "unknown/method".to_string(),
+                params: None,
+            },
+        )
+        .await
+        .expect("unknown response");
+        assert_eq!(unknown.error.expect("err").code, ERR_METHOD_NOT_FOUND);
+    }
+}

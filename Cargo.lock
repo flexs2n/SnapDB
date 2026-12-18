@@ -1578,8 +1578,10 @@ dependencies = [
  "async-trait",
  "snapdb-cow",
  "snapdb-engine",
+ "tempfile",
  "tokio",
  "tokio-postgres",
+ "ulid",
  "url",
  "zeroize",
 ]

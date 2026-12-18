@@ -26,6 +26,19 @@ SnapDB closes that gap without cloud lock-in, without replacing your database en
 
 ---
 
+## Engine Support & Maturity
+
+| Engine | Tier | Cloning Mechanism | Verification |
+| :--- | :--- | :--- | :--- |
+| **SQLite** | **Tier 1** | Online Backup API + OS CoW (`clonefile`, `FICLONE`, ReFS `DUPLICATE_EXTENTS`) | Full unit + E2E + crash-recovery + worktree test suite |
+| **PostgreSQL 15–19** | **Tier 1** | `CREATE DATABASE ... STRATEGY=FILE_COPY` (PG 18 `file_copy_method=clone` when mount-matched) + Docker Compose detection | Live PostgreSQL 18 CI integration suite |
+| **DuckDB** | **Beta** | Quiesced `CHECKPOINT` + OS CoW (refuses dirty uncheckpointed WAL) | Unit tests (requires `duckdb` CLI on `PATH`) |
+| **MySQL / MariaDB** | **Beta** | Streaming `mysqldump \| mysql` logical clone + JSON row diff | Unit tests (requires `mysql` & `mysqldump` on `PATH`) |
+
+> **PostgreSQL active connections:** PostgreSQL forbids `CREATE DATABASE ... TEMPLATE` while any connection is open to the template database. Use `snapdb proxy` for zero-disconnect branch switching, or pass `--force` to `snapdb rewind` to terminate active connections before swapping.
+
+---
+
 ## Quickstart
 
 ### 1. Build from Source
@@ -109,13 +122,13 @@ Exposed read-only MCP resources: `snapdb://active`, `snapdb://schema/current`, `
 | :--- | :--- |
 | `snapdb init [--source <ref>] [--env-file <path>] [--agent]` | Initialize repository, probe CoW, capture `base` snapshot, install hook |
 | `snapdb run [--auto-rewind\|--ephemeral] [--fail-on-destructive] -- <cmd>` | Run any command with isolated DB env injected |
-| `snapdb branch <name> [--from <ref>\|--from-worktree <path>]` | Fork an isolated DB branch from a snapshot or another worktree |
+| `snapdb branch <name> [--from <ref>\|--from-worktree <path>]` / `snapdb branch delete <name>` | Fork or delete an isolated DB branch |
 | `snapdb switch <name>` | Atomically bind active worktree to `<name>` |
 | `snapdb status [--verify]` / `snapdb list` / `snapdb log` | Inspect active binding, branches, disk usage, and checkpoint timeline |
-| `snapdb diff [base] [target]` | DDL + bounded PK row diff (`--json`, `--markdown`, `--sql`, `--fail-on-destructive`) |
-| `snapdb snapshot [label]` / `snapdb rewind [label] [--force]` | Capture verified checkpoint / controlled crash-safe rollback |
+| `snapdb diff [base] [target]` | DDL + bounded keyset PK row diff (`--json`, `--markdown`, `--sql`, `--fail-on-destructive`) |
+| `snapdb snapshot [label]` / `snapdb snapshot delete <id>` / `snapdb rewind [label] [--force]` | Capture/delete checkpoints and perform controlled crash-safe rollback |
 | `snapdb reset [--force]` / `snapdb refresh-base` / `snapdb promote` | Reset branch, refresh stale base, or promote branch to `main` |
-| `snapdb recover` | Deterministically recover an interrupted `op_journal` crash state |
+| `snapdb prune` / `snapdb gc` / `snapdb recover` | Prune stale worktrees & deleted Git branches / GC expired auto-snapshots / recover interrupted ops |
 | `snapdb export --output <file.snap> --policy <yaml>` / `snapdb import <file.snap>` | Export/import anonymized, `BLAKE3`-verified `.snap` bundles |
 | `snapdb proxy [--port 54320] [--upstream 127.0.0.1:5432]` | Opt-in loopback TCP router with Postgres `StartupMessage` rewriting |
 | `snapdb ci run --workers <n> -- <cmd>` | Mint isolated ephemeral DB branches per parallel CI worker |
