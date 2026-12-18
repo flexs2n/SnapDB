@@ -72,6 +72,19 @@ pub fn list_active_worktrees(cwd: &Path) -> Result<Vec<PathBuf>, CoreError> {
     Ok(paths)
 }
 
+pub fn list_local_git_branches(cwd: &Path) -> Result<std::collections::HashSet<String>, CoreError> {
+    let raw = run_git(
+        cwd,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
 pub fn hooks_dir(common_dir: &Path, worktree_root: &Path) -> PathBuf {
     if let Ok(custom) = run_git(worktree_root, &["config", "--get", "core.hooksPath"]) {
         let trimmed = custom.trim();

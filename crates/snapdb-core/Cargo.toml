@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+failpoints = []
+
 [dependencies]
 blake3.workspace = true
 rusqlite.workspace = true

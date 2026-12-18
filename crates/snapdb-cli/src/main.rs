@@ -63,6 +63,11 @@ enum Commands {
     },
     Branch {
         name: String,
+        target: Option<String>,
+        #[arg(long, short = 'D')]
+        delete: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         from: Option<String>,
         #[arg(long)]
@@ -108,6 +113,9 @@ enum Commands {
     },
     Snapshot {
         label: Option<String>,
+        target: Option<String>,
+        #[arg(long, short = 'D')]
+        delete: bool,
     },
     Rewind {
         label: Option<String>,
@@ -304,11 +312,38 @@ async fn dispatch(
         }
         Commands::Branch {
             name,
+            target,
+            delete,
+            force,
             from,
             from_worktree,
             no_switch,
         } => {
             let snapdb = SnapDb::open(cwd)?;
+            if delete || name == "delete" {
+                let delete_name = if delete {
+                    name
+                } else {
+                    target.ok_or_else(|| {
+                        CoreError::Usage("usage: snapdb branch delete <name>".to_string())
+                    })?
+                };
+                let deleted = snapdb.delete_branch(&delete_name, force).await?;
+                if as_json {
+                    print_json_ok("branch", &json!({ "deleted": deleted }));
+                } else {
+                    println!(
+                        "Deleted DB branch '{}' ({})",
+                        deleted.name, deleted.branch_id
+                    );
+                }
+                return Ok(EXIT_OK);
+            }
+            if target.is_some() {
+                return Err(CoreError::Usage(
+                    "unexpected extra argument; use 'snapdb branch <name>' or 'snapdb branch delete <name>'".to_string(),
+                ));
+            }
             let source = if let Some(wt) = from_worktree {
                 BranchSource::Worktree(wt)
             } else if let Some(ref_name) = from {
@@ -457,8 +492,35 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
-        Commands::Snapshot { label } => {
+        Commands::Snapshot {
+            label,
+            target,
+            delete,
+        } => {
             let snapdb = SnapDb::open(cwd)?;
+            if delete || label.as_deref() == Some("delete") {
+                let delete_target = if delete {
+                    label.ok_or_else(|| {
+                        CoreError::Usage("usage: snapdb snapshot delete <id-or-label>".to_string())
+                    })?
+                } else {
+                    target.ok_or_else(|| {
+                        CoreError::Usage("usage: snapdb snapshot delete <id-or-label>".to_string())
+                    })?
+                };
+                let deleted = snapdb.delete_snapshot(&delete_target).await?;
+                if as_json {
+                    print_json_ok("snapshot", &json!({ "deleted": deleted }));
+                } else {
+                    println!("Deleted snapshot {}", deleted.snapshot_id);
+                }
+                return Ok(EXIT_OK);
+            }
+            if target.is_some() {
+                return Err(CoreError::Usage(
+                    "unexpected extra argument; use 'snapdb snapshot [label]' or 'snapdb snapshot delete <id-or-label>'".to_string(),
+                ));
+            }
             let snap = snapdb.snapshot(label, "manual").await?;
             let _ = events.emit(
                 "snapshot.created",
@@ -538,17 +600,29 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
-        Commands::Prune | Commands::Gc => {
+        Commands::Prune => {
             let snapdb = SnapDb::open(cwd)?;
-            let report = snapdb.prune_and_gc().await?;
+            let report = snapdb.prune().await?;
             if as_json {
                 print_json_ok("prune", &report);
             } else {
                 println!(
-                    "Pruned {} worktree(s), {} branch(es), {} snapshot(s)",
+                    "Pruned {} worktree(s), {} orphaned branch(es)",
                     report.removed_worktrees.len(),
                     report.removed_branches.len(),
-                    report.removed_snapshots.len()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Gc => {
+            let snapdb = SnapDb::open(cwd)?;
+            let report = snapdb.gc().await?;
+            if as_json {
+                print_json_ok("gc", &report);
+            } else {
+                println!(
+                    "Garbage collected {} expired auto-snapshot(s)",
+                    report.removed_snapshots.len(),
                 );
             }
             Ok(EXIT_OK)

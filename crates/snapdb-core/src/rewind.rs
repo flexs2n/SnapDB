@@ -95,6 +95,7 @@ pub async fn execute_rewind(
         return Err(swap_err.into());
     }
 
+    #[cfg(feature = "failpoints")]
     if std::env::var("SNAPDB_TEST_FAILPOINT").as_deref() == Ok("before_swap_commit") {
         std::mem::forget(guard);
         std::process::exit(99);
@@ -131,9 +132,27 @@ pub async fn recover_incomplete_ops(
 
     for op in ops {
         match op.status.as_str() {
-            "STARTED" | "PRESERVING" => {
+            "STARTED" => {
                 if let Some(rec_ref) = &op.recovery_ref {
                     let _ = engine.drop_storage(rec_ref).await;
+                }
+                catalog.update_op_status(&op.op_id, "ROLLED_BACK", None, Some("recovered"))?;
+                recovered.push(op.op_id);
+            }
+            "PRESERVING" => {
+                if let (Some(branch), Some(rec_ref)) =
+                    (catalog.get_branch_by_id(&op.target_id)?, &op.recovery_ref)
+                {
+                    let target_healthy = engine.health_check(&branch.storage_ref).await.is_ok();
+                    if !target_healthy && engine.health_check(rec_ref).await.is_ok() {
+                        engine
+                            .restore_recovery(&branch.storage_ref, rec_ref)
+                            .await?;
+                        engine.health_check(&branch.storage_ref).await?;
+                    }
+                    if engine.health_check(&branch.storage_ref).await.is_ok() {
+                        let _ = engine.drop_storage(rec_ref).await;
+                    }
                 }
                 catalog.update_op_status(&op.op_id, "ROLLED_BACK", None, Some("recovered"))?;
                 recovered.push(op.op_id);

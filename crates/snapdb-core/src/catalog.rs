@@ -332,6 +332,80 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn find_snapshot_by_id(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotRecord>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_id, label, kind, branch_id, engine, storage_ref,
+                        git_commit_sha, migration_hash, summary_json, blake3_digest,
+                        size_bytes, verified, created_at
+                 FROM snapshots
+                 WHERE snapshot_id = ?1
+                 LIMIT 1",
+                params![snapshot_id],
+                map_snapshot_row,
+            )
+            .optional()
+            .map_err(|e| CoreError::Catalog(e.to_string()))
+    }
+
+    pub fn find_snapshot_for_branch(
+        &self,
+        branch_id: &str,
+        key: &str,
+    ) -> Result<Option<SnapshotRecord>, CoreError> {
+        if let Some((branch_name, label)) = key.split_once(':') {
+            let Some(target_branch) = self.get_branch_by_name(branch_name)? else {
+                return Ok(None);
+            };
+            return self.find_snapshot_label_in_branch(&target_branch.branch_id, label);
+        }
+
+        if let Some(by_id) = self.find_snapshot_by_id(key)? {
+            return Ok(Some(by_id));
+        }
+
+        if let Some(in_branch) = self.find_snapshot_label_in_branch(branch_id, key)? {
+            return Ok(Some(in_branch));
+        }
+
+        self.conn
+            .query_row(
+                "SELECT snapshot_id, label, kind, branch_id, engine, storage_ref,
+                        git_commit_sha, migration_hash, summary_json, blake3_digest,
+                        size_bytes, verified, created_at
+                 FROM snapshots
+                 WHERE label = ?1 AND kind = 'base'
+                 ORDER BY created_at DESC LIMIT 1",
+                params![key],
+                map_snapshot_row,
+            )
+            .optional()
+            .map_err(|e| CoreError::Catalog(e.to_string()))
+    }
+
+    fn find_snapshot_label_in_branch(
+        &self,
+        branch_id: &str,
+        label: &str,
+    ) -> Result<Option<SnapshotRecord>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_id, label, kind, branch_id, engine, storage_ref,
+                        git_commit_sha, migration_hash, summary_json, blake3_digest,
+                        size_bytes, verified, created_at
+                 FROM snapshots
+                 WHERE branch_id = ?1 AND label = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![branch_id, label],
+                map_snapshot_row,
+            )
+            .optional()
+            .map_err(|e| CoreError::Catalog(e.to_string()))
+    }
+
     pub fn find_snapshot(&self, key: &str) -> Result<Option<SnapshotRecord>, CoreError> {
         self.conn
             .query_row(
@@ -339,7 +413,7 @@ impl Catalog {
                         git_commit_sha, migration_hash, summary_json, blake3_digest,
                         size_bytes, verified, created_at
                  FROM snapshots
-                 WHERE snapshot_id = ?1 OR label = ?1
+                 WHERE snapshot_id = ?1 OR (label = ?1 AND kind = 'base')
                  ORDER BY created_at DESC LIMIT 1",
                 params![key],
                 map_snapshot_row,

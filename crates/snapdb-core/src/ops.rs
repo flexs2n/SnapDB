@@ -24,7 +24,7 @@ use crate::config::RepoConfig;
 use crate::git::{
     GitContext, compute_migration_hash, compute_repo_short_id, ensure_gitignore_entry,
     install_post_checkout_hook, is_post_checkout_hook_installed, list_active_worktrees,
-    resolve_git_context, uninstall_post_checkout_hook,
+    list_local_git_branches, resolve_git_context, uninstall_post_checkout_hook,
 };
 use crate::guard::CredentialGuard;
 use crate::orm::{DetectedOrm, detect_orms, discover_orm_database_source};
@@ -210,6 +210,11 @@ pub struct SnapDb {
 impl SnapDb {
     pub async fn init(cwd: &Path, opts: InitOptions) -> Result<InitResult, CoreError> {
         let git = resolve_git_context(cwd)?;
+        if git.snapdb_dir.join("config.toml").exists() || git.snapdb_dir.join("meta.db").exists() {
+            return Err(CoreError::Usage(
+                "snapdb is already initialized in this repository; run 'snapdb status' or 'snapdb refresh-base'".to_string(),
+            ));
+        }
         fs::create_dir_all(&git.snapdb_dir)?;
 
         let (engine_name, source_ref, env_var_name) =
@@ -441,12 +446,11 @@ impl SnapDb {
         switch_to: bool,
     ) -> Result<BranchRecord, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
-        let sanitized = sanitize_branch_name(name);
-        if let Some(existing) = self.catalog.get_branch_by_name(&sanitized)? {
-            if switch_to {
-                self.bind_worktree_to_branch(&existing)?;
-            }
-            return Ok(existing);
+        let normalized = validate_branch_name(name)?;
+        if self.catalog.get_branch_by_name(&normalized)?.is_some() {
+            return Err(CoreError::Usage(format!(
+                "branch '{normalized}' already exists; use 'snapdb switch {normalized}' or 'snapdb branch delete {normalized}'"
+            )));
         }
 
         let (parent_snap_id, source_storage_ref) = match source {
@@ -458,7 +462,12 @@ impl SnapDb {
                 (Some(base.snapshot_id), base.storage_ref)
             }
             BranchSource::SnapshotOrBranch(ref_name) => {
-                if let Some(snap) = self.catalog.find_snapshot(&ref_name)? {
+                let active_branch_id = self.active_branch().ok().map(|b| b.branch_id);
+                let found_snap = match active_branch_id.as_deref() {
+                    Some(bid) => self.catalog.find_snapshot_for_branch(bid, &ref_name)?,
+                    None => self.catalog.find_snapshot(&ref_name)?,
+                };
+                if let Some(snap) = found_snap {
                     (Some(snap.snapshot_id), snap.storage_ref)
                 } else if let Some(br) = self.catalog.get_branch_by_name(&ref_name)? {
                     let temp_snap = self
@@ -504,7 +513,7 @@ impl SnapDb {
 
         let record = BranchRecord {
             branch_id,
-            name: sanitized,
+            name: normalized,
             engine: self.config.engine.clone(),
             parent_snapshot: parent_snap_id,
             storage_ref: receipt.storage_ref,
@@ -521,11 +530,11 @@ impl SnapDb {
 
     pub fn switch(&self, name: &str) -> Result<BranchRecord, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
-        let sanitized = sanitize_branch_name(name);
+        let normalized = validate_branch_name(name)?;
         let branch = self
             .catalog
-            .get_branch_by_name(&sanitized)?
-            .ok_or(CoreError::NotFound(sanitized))?;
+            .get_branch_by_name(&normalized)?
+            .ok_or(CoreError::NotFound(normalized))?;
         self.bind_worktree_to_branch(&branch)?;
         Ok(branch)
     }
@@ -605,7 +614,7 @@ impl SnapDb {
         let snap = match target_label {
             Some(lbl) => self
                 .catalog
-                .find_snapshot(lbl)?
+                .find_snapshot_for_branch(&branch.branch_id, lbl)?
                 .ok_or_else(|| CoreError::NotFound(lbl.to_string()))?,
             None => self
                 .catalog
@@ -685,10 +694,12 @@ impl SnapDb {
     ) -> Result<PromoteResult, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let source_branch = match source_branch_name {
-            Some(name) => self
-                .catalog
-                .get_branch_by_name(&sanitize_branch_name(name))?
-                .ok_or_else(|| CoreError::NotFound(name.to_string()))?,
+            Some(name) => {
+                let normalized = validate_branch_name(name)?;
+                self.catalog
+                    .get_branch_by_name(&normalized)?
+                    .ok_or_else(|| CoreError::NotFound(name.to_string()))?
+            }
             None => self.active_branch()?,
         };
 
@@ -756,7 +767,7 @@ impl SnapDb {
         let branch = self.active_branch()?;
         let snap = self
             .catalog
-            .find_snapshot(target_label)?
+            .find_snapshot_for_branch(&branch.branch_id, target_label)?
             .ok_or_else(|| CoreError::NotFound(target_label.to_string()))?;
 
         let blockers = self.engine.active_connections(&branch.storage_ref).await?;
@@ -1112,19 +1123,14 @@ impl SnapDb {
         }
         ensure_no_incomplete_ops(&self.catalog)?;
 
-        let target_name = self
-            .git
-            .git_branch
-            .as_deref()
-            .map(sanitize_branch_name)
-            .unwrap_or_else(|| self.git.worktree_id.clone());
+        let target_name = match self.git.git_branch.as_deref() {
+            Some(name) => validate_branch_name(name)?,
+            None => self.git.worktree_id.clone(),
+        };
 
-        if let Some(wt) = self.catalog.get_worktree(&self.git.worktree_id)?
-            && let Some(active_id) = wt.active_branch_id
-            && let Some(active_br) = self.catalog.get_branch_by_id(&active_id)?
-            && active_br.name == target_name
-        {
-            return Ok(Some(active_br));
+        if let Some(existing) = self.catalog.get_branch_by_name(&target_name)? {
+            self.bind_worktree_to_branch(&existing)?;
+            return Ok(Some(existing));
         }
 
         let branch = self
@@ -1141,7 +1147,96 @@ impl SnapDb {
         uninstall_post_checkout_hook(&self.git.common_dir, &self.git.worktree_root)
     }
 
-    pub async fn prune_and_gc(&self) -> Result<PruneReport, CoreError> {
+    pub async fn delete_branch(&self, name: &str, force: bool) -> Result<BranchRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let normalized = validate_branch_name(name)?;
+        let branch = self
+            .catalog
+            .get_branch_by_name(&normalized)?
+            .ok_or_else(|| CoreError::NotFound(normalized.clone()))?;
+
+        if branch.is_protected && !force {
+            return Err(CoreError::Usage(format!(
+                "branch '{}' is protected; pass --force to delete it",
+                branch.name
+            )));
+        }
+
+        let bound_worktrees: Vec<String> = self
+            .catalog
+            .list_worktrees()?
+            .into_iter()
+            .filter(|w| w.active_branch_id.as_deref() == Some(branch.branch_id.as_str()))
+            .map(|w| w.worktree_id)
+            .collect();
+        if !bound_worktrees.is_empty() {
+            return Err(CoreError::Usage(format!(
+                "branch '{}' is currently active in worktree(s): {}; switch away first",
+                branch.name,
+                bound_worktrees.join(", ")
+            )));
+        }
+
+        if !force {
+            let blockers = self.engine.active_connections(&branch.storage_ref).await?;
+            if !blockers.is_empty() {
+                return Err(CoreError::ActiveConnections {
+                    target: branch.storage_ref.clone(),
+                    blockers,
+                });
+            }
+        }
+
+        self.engine.drop_storage(&branch.storage_ref).await?;
+        self.catalog.delete_branch(&branch.branch_id)?;
+        Ok(branch)
+    }
+
+    pub async fn delete_snapshot(&self, key: &str) -> Result<SnapshotRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let active_branch_id = self.active_branch().ok().map(|b| b.branch_id);
+        let snap = match active_branch_id.as_deref() {
+            Some(bid) => self.catalog.find_snapshot_for_branch(bid, key)?,
+            None => self.catalog.find_snapshot(key)?,
+        }
+        .ok_or_else(|| CoreError::NotFound(key.to_string()))?;
+
+        if snap.kind == "base" {
+            let base_count = self
+                .catalog
+                .list_snapshots(None, 500)?
+                .into_iter()
+                .filter(|s| s.kind == "base")
+                .count();
+            if base_count <= 1 {
+                return Err(CoreError::Usage(
+                    "cannot delete the only base snapshot; run 'snapdb refresh-base' first"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let dependent_branches: Vec<String> = self
+            .catalog
+            .list_branches()?
+            .into_iter()
+            .filter(|b| b.parent_snapshot.as_deref() == Some(snap.snapshot_id.as_str()))
+            .map(|b| b.name)
+            .collect();
+        if !dependent_branches.is_empty() {
+            return Err(CoreError::Usage(format!(
+                "snapshot '{}' is referenced as parent by branch(es): {}",
+                snap.snapshot_id,
+                dependent_branches.join(", ")
+            )));
+        }
+
+        self.engine.drop_storage(&snap.storage_ref).await?;
+        self.catalog.delete_snapshot(&snap.snapshot_id)?;
+        Ok(snap)
+    }
+
+    pub async fn prune(&self) -> Result<PruneReport, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let live_paths: HashSet<String> = list_active_worktrees(&self.git.worktree_root)?
             .into_iter()
@@ -1163,10 +1258,14 @@ impl SnapDb {
             .into_iter()
             .filter_map(|w| w.active_branch_id)
             .collect();
+        let live_git_branches = list_local_git_branches(&self.git.worktree_root)?;
 
         let mut removed_branches = Vec::new();
         for br in self.catalog.list_branches()? {
-            if br.is_protected || bound_branch_ids.contains(&br.branch_id) {
+            if br.is_protected
+                || bound_branch_ids.contains(&br.branch_id)
+                || live_git_branches.contains(&br.name)
+            {
                 continue;
             }
             if self
@@ -1182,11 +1281,30 @@ impl SnapDb {
             }
         }
 
+        Ok(PruneReport {
+            removed_worktrees,
+            removed_branches,
+            removed_snapshots: Vec::new(),
+        })
+    }
+
+    pub async fn gc(&self) -> Result<PruneReport, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let parent_snap_ids: HashSet<String> = self
+            .catalog
+            .list_branches()?
+            .into_iter()
+            .filter_map(|b| b.parent_snapshot)
+            .collect();
+
         let mut removed_snapshots = Vec::new();
         let all_snaps = self.catalog.list_snapshots(None, 500)?;
         let auto_snaps: Vec<_> = all_snaps
             .into_iter()
-            .filter(|s| s.kind == "auto_run" || s.kind == "auto_agent")
+            .filter(|s| {
+                (s.kind == "auto_run" || s.kind == "auto_agent")
+                    && !parent_snap_ids.contains(&s.snapshot_id)
+            })
             .collect();
         if auto_snaps.len() > self.config.retention_auto_snapshots {
             for snap in auto_snaps
@@ -1199,12 +1317,24 @@ impl SnapDb {
             }
         }
 
+        let recovery_dir = self.git.snapdb_dir.join("recovery");
+        if recovery_dir.exists() {
+            let _ = fs::remove_dir_all(&recovery_dir);
+        }
+
         self.catalog.vacuum()?;
         Ok(PruneReport {
-            removed_worktrees,
-            removed_branches,
+            removed_worktrees: Vec::new(),
+            removed_branches: Vec::new(),
             removed_snapshots,
         })
+    }
+
+    pub async fn prune_and_gc(&self) -> Result<PruneReport, CoreError> {
+        let mut pruned = self.prune().await?;
+        let gc_res = self.gc().await?;
+        pruned.removed_snapshots = gc_res.removed_snapshots;
+        Ok(pruned)
     }
 
     pub async fn doctor(&self, fix: bool, snapdb_bin: &str) -> Result<DoctorReport, CoreError> {
@@ -1304,13 +1434,17 @@ impl SnapDb {
     }
 
     fn resolve_ref(&self, name: &str) -> Result<(String, String), CoreError> {
-        if let Some(br) = self
-            .catalog
-            .get_branch_by_name(&sanitize_branch_name(name))?
+        if let Ok(normalized) = validate_branch_name(name)
+            && let Some(br) = self.catalog.get_branch_by_name(&normalized)?
         {
             return Ok((br.name, br.storage_ref));
         }
-        if let Some(snap) = self.catalog.find_snapshot(name)? {
+        let active_branch_id = self.active_branch().ok().map(|b| b.branch_id);
+        let snap = match active_branch_id.as_deref() {
+            Some(bid) => self.catalog.find_snapshot_for_branch(bid, name)?,
+            None => self.catalog.find_snapshot(name)?,
+        };
+        if let Some(snap) = snap {
             return Ok((snap.label.unwrap_or(snap.snapshot_id), snap.storage_ref));
         }
         Err(CoreError::NotFound(name.to_string()))
@@ -1653,17 +1787,18 @@ fn format_env_value(
     }
 }
 
-fn sanitize_branch_name(name: &str) -> String {
-    name.trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn validate_branch_name(name: &str) -> Result<String, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CoreError::Usage(format!("invalid branch name '{name}'")));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn detect_migration_paths(root: &Path) -> Vec<String> {

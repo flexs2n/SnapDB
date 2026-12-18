@@ -130,16 +130,7 @@ impl DatabaseEngine for DuckDbEngine {
                     target.display()
                 )));
             }
-            if cli::health_check(&target).is_ok() {
-                return Ok(());
-            }
-            let meta = fs::metadata(&target)?;
-            if meta.len() == 0 {
-                return Err(EngineError::IntegrityFailed(
-                    "duckdb file is empty".to_string(),
-                ));
-            }
-            Ok(())
+            cli::health_check(&target)
         })
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?
@@ -199,7 +190,17 @@ fn create_snapshot_blocking(src: &Path, dst: &Path) -> Result<SnapshotReceipt, E
         return Err(EngineError::ActiveConnections(blockers));
     }
 
-    let _ = cli::checkpoint(src);
+    let wal = handles::wal_path(src);
+    let checkpoint_res = cli::checkpoint(src);
+    if let Err(err) = &checkpoint_res
+        && wal.exists()
+        && fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(true)
+    {
+        return Err(EngineError::IntegrityFailed(format!(
+            "cannot snapshot duckdb database with uncheckpointed WAL ({}): {err}",
+            wal.display()
+        )));
+    }
 
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -208,6 +209,7 @@ fn create_snapshot_blocking(src: &Path, dst: &Path) -> Result<SnapshotReceipt, E
     let backend = OsCowBackend;
     backend.clone_file(src, dst)?;
 
+    let verified = cli::health_check(dst).is_ok();
     let digest = hash_file_blake3(dst)?;
     let size_bytes = fs::metadata(dst)?.len();
     set_readonly(dst)?;
@@ -216,7 +218,7 @@ fn create_snapshot_blocking(src: &Path, dst: &Path) -> Result<SnapshotReceipt, E
         storage_ref: dst.to_string_lossy().into_owned(),
         blake3_digest: Some(digest),
         size_bytes,
-        verified: true,
+        verified,
     })
 }
 
@@ -299,8 +301,21 @@ mod tests {
             .create_snapshot(&src.to_string_lossy(), &snap.to_string_lossy())
             .await
             .expect("snapshot");
-        assert!(receipt.verified);
+        assert!(!receipt.verified);
         assert!(fs::metadata(&snap).expect("meta").permissions().readonly());
+        assert!(engine.health_check(&snap.to_string_lossy()).await.is_err());
+
+        let wal = handles::wal_path(&src);
+        fs::write(&wal, b"UNCHECKPOINTED_WAL_BYTES").expect("write wal");
+        let wal_err = engine
+            .create_snapshot(
+                &src.to_string_lossy(),
+                &dir.path().join("snap2.duckdb").to_string_lossy(),
+            )
+            .await
+            .expect_err("must refuse snapshot when uncheckpointed WAL cannot be checkpointed");
+        assert!(matches!(wal_err, EngineError::IntegrityFailed(_)));
+        let _ = fs::remove_file(&wal);
 
         let fs_cap = FsCapability {
             mount_point: dir.path().to_path_buf(),
