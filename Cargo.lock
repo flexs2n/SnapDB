@@ -1282,6 +1282,7 @@ dependencies = [
  "snapdb-diff",
  "snapdb-engine",
  "snapdb-engine-duckdb",
+ "snapdb-engine-mysql",
  "snapdb-engine-postgres",
  "snapdb-engine-sqlite",
  "tempfile",
@@ -1337,6 +1338,17 @@ dependencies = [
  "snapdb-engine",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "snapdb-engine-mysql"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "snapdb-cow",
+ "snapdb-engine",
+ "tokio",
+ "url",
 ]
 
 [[package]]

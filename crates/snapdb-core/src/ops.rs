@@ -11,6 +11,9 @@ use snapdb_diff::{
 };
 use snapdb_engine::{validate_local_dsn, ConnectionBlocker, DatabaseEngine, SchemaIr};
 use snapdb_engine_duckdb::DuckDbEngine;
+use snapdb_engine_mysql::{
+    extract_mysql_database_name, rewrite_mysql_dsn_database, MysqlEngine,
+};
 use snapdb_engine_postgres::{
     detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database, PostgresEngine,
 };
@@ -1411,6 +1414,16 @@ fn build_engine(
     match config.engine.as_str() {
         "sqlite" => Ok(Box::new(SqliteEngine::new())),
         "duckdb" => Ok(Box::new(DuckDbEngine::new())),
+        "mysql" => {
+            let dsn = runtime_pg_dsn
+                .ok_or_else(|| {
+                    CoreError::Usage(
+                        "mysql DATABASE_URL not found in environment or .env".to_string(),
+                    )
+                })?
+                .to_string();
+            Ok(Box::new(MysqlEngine::new(dsn)?))
+        }
         "postgres" => {
             let dsn = runtime_pg_dsn
                 .ok_or_else(|| {
@@ -1432,7 +1445,7 @@ fn build_engine(
 }
 
 fn build_snapshot_storage_ref(git: &GitContext, engine: &str, snap_id: &str) -> String {
-    if engine == "postgres" {
+    if engine == "postgres" || engine == "mysql" {
         let repo_id = compute_repo_short_id(&git.common_dir);
         format!("snapdb_{repo_id}_{snap_id}")
     } else {
@@ -1451,7 +1464,7 @@ fn build_snapshot_storage_ref(git: &GitContext, engine: &str, snap_id: &str) -> 
 }
 
 fn build_branch_storage_ref(git: &GitContext, engine: &str, branch_id: &str) -> String {
-    if engine == "postgres" {
+    if engine == "postgres" || engine == "mysql" {
         let repo_id = compute_repo_short_id(&git.common_dir);
         format!("snapdb_{repo_id}_{branch_id}")
     } else {
@@ -1510,7 +1523,7 @@ fn resolve_init_source(
 }
 
 fn resolve_runtime_pg_dsn(config: &RepoConfig, worktree_root: &Path) -> Option<CredentialGuard> {
-    if config.engine != "postgres" {
+    if config.engine != "postgres" && config.engine != "mysql" {
         return None;
     }
     if let Ok(val) = std::env::var(&config.env_var_name) {
@@ -1541,6 +1554,8 @@ fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
 fn infer_engine_from_source(source: &str) -> String {
     if source.starts_with("postgres://") || source.starts_with("postgresql://") {
         "postgres".to_string()
+    } else if source.starts_with("mysql://") || source.starts_with("mariadb://") {
+        "mysql".to_string()
     } else if source.ends_with(".duckdb") || source.ends_with(".ddb") {
         "duckdb".to_string()
     } else {
@@ -1549,7 +1564,7 @@ fn infer_engine_from_source(source: &str) -> String {
 }
 
 fn default_env_var(engine: &str) -> String {
-    if engine == "postgres" {
+    if engine == "postgres" || engine == "mysql" {
         "DATABASE_URL".to_string()
     } else {
         "DATABASE_PATH".to_string()
@@ -1575,6 +1590,8 @@ fn resolve_sqlite_path_if_needed(engine: &str, root: &Path, src: &str) -> String
 fn resolve_engine_source_ref(engine: &str, src: &str) -> Result<String, CoreError> {
     if engine == "postgres" {
         Ok(extract_database_name(src)?)
+    } else if engine == "mysql" {
+        Ok(extract_mysql_database_name(src)?)
     } else {
         Ok(src.to_string())
     }
@@ -1587,6 +1604,8 @@ fn sanitize_source_for_config(
 ) -> Result<String, CoreError> {
     if engine == "postgres" {
         Ok(extract_database_name(src)?)
+    } else if engine == "mysql" {
+        Ok(extract_mysql_database_name(src)?)
     } else if let Ok(rel) = Path::new(src).strip_prefix(worktree_root) {
         Ok(rel.to_string_lossy().into_owned())
     } else {
@@ -1604,6 +1623,11 @@ fn format_env_value(
             CoreError::Usage("postgres DATABASE_URL missing from environment".to_string())
         })?;
         Ok(rewrite_dsn_database(base_dsn, storage_ref)?)
+    } else if config.engine == "mysql" {
+        let base_dsn = runtime_pg_dsn.ok_or_else(|| {
+            CoreError::Usage("mysql DATABASE_URL missing from environment".to_string())
+        })?;
+        Ok(rewrite_mysql_dsn_database(base_dsn, storage_ref)?)
     } else {
         Ok(storage_ref.to_string())
     }

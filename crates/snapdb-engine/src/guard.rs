@@ -13,14 +13,14 @@ pub fn validate_local_dsn(dsn: &str) -> Result<(), EngineError> {
 
     match parsed.scheme() {
         "sqlite" | "file" => Ok(()),
-        "postgres" | "postgresql" => validate_postgres_host(&parsed),
+        "postgres" | "postgresql" | "mysql" | "mariadb" => validate_network_host(&parsed),
         scheme => Err(EngineError::InvalidConfig(format!(
             "unsupported database scheme: {scheme}"
         ))),
     }
 }
 
-fn validate_postgres_host(parsed: &Url) -> Result<(), EngineError> {
+fn validate_network_host(parsed: &Url) -> Result<(), EngineError> {
     if let Some(host) = parsed.host_str() {
         if is_loopback_host(host) {
             return Ok(());

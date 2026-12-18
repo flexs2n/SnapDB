@@ -144,7 +144,7 @@ pub async fn recover_incomplete_ops(
 }
 
 fn build_recovery_ref(snapdb_dir: &Path, engine_name: &str, op_id: &str) -> String {
-    if engine_name == "postgres" {
+    if engine_name == "postgres" || engine_name == "mysql" {
         format!("snapdb_rec_{}", op_id.replace('-', "_"))
     } else {
         let filename = if engine_name == "duckdb" {
