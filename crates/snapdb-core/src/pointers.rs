@@ -87,6 +87,22 @@ pub fn scaffold_agent_instructions(worktree_root: &Path) -> Result<PathBuf, Core
     );
     cleaned.push_str(&snippet);
     atomic_write(&target, cleaned.as_bytes())?;
+
+    let mcp_path = worktree_root.join(".mcp.json");
+    if !mcp_path.exists() {
+        let mcp_json = serde_json::json!({
+            "mcpServers": {
+                "snapdb": {
+                    "command": "snapdb",
+                    "args": ["mcp", "--repo", "."]
+                }
+            }
+        });
+        if let Ok(encoded) = serde_json::to_string_pretty(&mcp_json) {
+            atomic_write(&mcp_path, encoded.as_bytes())?;
+        }
+    }
+
     Ok(target)
 }
 

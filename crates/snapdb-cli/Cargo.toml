@@ -16,6 +16,7 @@ serde_json.workspace = true
 snapdb-core = { path = "../snapdb-core" }
 snapdb-diff = { path = "../snapdb-diff" }
 snapdb-engine = { path = "../snapdb-engine" }
+snapdb-mcp = { path = "../snapdb-mcp" }
 tokio.workspace = true
 
 [dev-dependencies]

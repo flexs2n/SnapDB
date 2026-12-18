@@ -133,6 +133,7 @@ enum Commands {
         #[arg(long)]
         fix: bool,
     },
+    Mcp,
     #[command(name = "_hook", hide = true)]
     InternalHook {
         #[command(subcommand)]
@@ -519,6 +520,10 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
             }
             Ok(EXIT_OK)
         }
+        Commands::Mcp => {
+            snapdb_mcp::serve_stdio(cwd.clone()).await?;
+            Ok(EXIT_OK)
+        }
         Commands::InternalHook { hook } => match hook {
             InternalHookKind::PostCheckout {
                 prev_head,
@@ -569,6 +574,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Gc => "gc",
         Commands::Hook { .. } => "hook",
         Commands::Doctor { .. } => "doctor",
+        Commands::Mcp => "mcp",
         Commands::InternalHook { .. } => "_hook",
     }
 }
