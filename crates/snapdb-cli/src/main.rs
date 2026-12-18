@@ -3,7 +3,8 @@ mod output;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{generate, Shell};
 use serde_json::json;
 use snapdb_core::{
     BranchSource, CoreError, InitOptions, RunOptions, SnapDb, EXIT_OK,
@@ -134,6 +135,10 @@ enum Commands {
         fix: bool,
     },
     Mcp,
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
     #[command(name = "_hook", hide = true)]
     InternalHook {
         #[command(subcommand)]
@@ -524,6 +529,11 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
             snapdb_mcp::serve_stdio(cwd.clone()).await?;
             Ok(EXIT_OK)
         }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "snapdb", &mut std::io::stdout());
+            Ok(EXIT_OK)
+        }
         Commands::InternalHook { hook } => match hook {
             InternalHookKind::PostCheckout {
                 prev_head,
@@ -575,6 +585,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Hook { .. } => "hook",
         Commands::Doctor { .. } => "doctor",
         Commands::Mcp => "mcp",
+        Commands::Completions { .. } => "completions",
         Commands::InternalHook { .. } => "_hook",
     }
 }
