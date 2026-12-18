@@ -24,10 +24,7 @@ pub fn evaluate_guardrails(
     if policy.fail_on_schema_drift && !report.schema_changes.is_empty() {
         violations.push(GuardrailViolation {
             rule: "fail_on_schema_drift".to_string(),
-            message: format!(
-                "detected {} schema change(s)",
-                report.schema_changes.len()
-            ),
+            message: format!("detected {} schema change(s)", report.schema_changes.len()),
         });
     }
 
@@ -53,15 +50,13 @@ pub fn evaluate_guardrails(
                     to_type,
                     from_nullable,
                     to_nullable,
-                } => {
-                    if from_type != to_type || (*from_nullable && !*to_nullable) {
-                        violations.push(GuardrailViolation {
-                            rule: "fail_on_destructive".to_string(),
-                            message: format!(
-                                "column '{table}.{column}' altered ({from_type} -> {to_type})"
-                            ),
-                        });
-                    }
+                } if (from_type != to_type || (*from_nullable && !*to_nullable)) => {
+                    violations.push(GuardrailViolation {
+                        rule: "fail_on_destructive".to_string(),
+                        message: format!(
+                            "column '{table}.{column}' altered ({from_type} -> {to_type})"
+                        ),
+                    });
                 }
                 _ => {}
             }
@@ -74,15 +69,15 @@ pub fn evaluate_guardrails(
 
     if let Some(limit) = max_deletes {
         for row_diff in &report.row_summary {
-            if let TableRowDiff::Diffed { table, deleted, .. } = row_diff {
-                if *deleted > limit {
-                    violations.push(GuardrailViolation {
-                        rule: "max_deletes".to_string(),
-                        message: format!(
-                            "table '{table}' deleted {deleted} row(s), exceeding limit {limit}"
-                        ),
-                    });
-                }
+            if let TableRowDiff::Diffed { table, deleted, .. } = row_diff
+                && *deleted > limit
+            {
+                violations.push(GuardrailViolation {
+                    rule: "max_deletes".to_string(),
+                    message: format!(
+                        "table '{table}' deleted {deleted} row(s), exceeding limit {limit}"
+                    ),
+                });
             }
         }
     }

@@ -41,7 +41,9 @@ fn validate_network_host(parsed: &Url) -> Result<(), EngineError> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let normalized = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let normalized = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 

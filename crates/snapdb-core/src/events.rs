@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::catalog::now_epoch_ms;
 use crate::CoreError;
+use crate::catalog::now_epoch_ms;
 
 #[derive(Debug, Clone)]
 pub struct EventSink {
@@ -44,10 +44,10 @@ pub fn emit_to_path(
     worktree_id: &str,
     payload: Value,
 ) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let record = LifecycleEvent {
         timestamp_ms: now_epoch_ms(),
@@ -74,10 +74,18 @@ mod tests {
         let log_path = dir.path().join("events.ndjson");
         let sink = EventSink::to_file(log_path.clone());
 
-        sink.emit("worktree.bound", "wt_1234567890ab", json!({ "branch": "main" }))
-            .expect("emit 1");
-        sink.emit("snapshot.created", "wt_1234567890ab", json!({ "snapshot_id": "snap_1" }))
-            .expect("emit 2");
+        sink.emit(
+            "worktree.bound",
+            "wt_1234567890ab",
+            json!({ "branch": "main" }),
+        )
+        .expect("emit 1");
+        sink.emit(
+            "snapshot.created",
+            "wt_1234567890ab",
+            json!({ "snapshot_id": "snap_1" }),
+        )
+        .expect("emit 2");
 
         let content = fs::read_to_string(&log_path).expect("read");
         let lines: Vec<&str> = content.lines().collect();

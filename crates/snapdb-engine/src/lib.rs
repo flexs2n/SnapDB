@@ -103,11 +103,8 @@ pub trait DatabaseEngine: Send + Sync {
     async fn health_check(&self, target_ref: &str) -> Result<(), EngineError>;
     async fn drop_storage(&self, storage_ref: &str) -> Result<(), EngineError>;
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError>;
-    async fn estimate_row_count(
-        &self,
-        target_ref: &str,
-        table: &str,
-    ) -> Result<usize, EngineError>;
+    async fn estimate_row_count(&self, target_ref: &str, table: &str)
+    -> Result<usize, EngineError>;
     async fn fetch_pk_chunk(
         &self,
         target_ref: &str,

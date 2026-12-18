@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use snapdb_diff::{
-    diff_schema, evaluate_guardrails, merge_join_sorted_slices, DiffReport, GuardrailPolicy,
-    SchemaChange, TableRowDiff,
+    DiffReport, GuardrailPolicy, SchemaChange, TableRowDiff, diff_schema, evaluate_guardrails,
+    merge_join_sorted_slices,
 };
 use snapdb_engine::{CanonicalRow, CanonicalValue, ColumnIr, SchemaIr, TableIr};
 

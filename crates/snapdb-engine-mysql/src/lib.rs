@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 use async_trait::async_trait;
 use snapdb_cow::FsCapability;
 use snapdb_engine::{
-    validate_local_dsn, BranchReceipt, CanonicalRow, CanonicalValue, ColumnIr, ConnectionBlocker,
-    DatabaseEngine, EngineError, SchemaIr, SnapshotReceipt, TableIr,
+    BranchReceipt, CanonicalRow, CanonicalValue, ColumnIr, ConnectionBlocker, DatabaseEngine,
+    EngineError, SchemaIr, SnapshotReceipt, TableIr, validate_local_dsn,
 };
 use url::Url;
 
@@ -239,7 +239,10 @@ impl DatabaseEngine for MysqlEngine {
         let target = target_ref.to_string();
         let snap = snapshot_ref.to_string();
         tokio::task::spawn_blocking(move || {
-            this.run_sql(None, &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)))?;
+            this.run_sql(
+                None,
+                &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)),
+            )?;
             this.clone_logical(&snap, &target)
         })
         .await
@@ -255,7 +258,10 @@ impl DatabaseEngine for MysqlEngine {
         let target = target_ref.to_string();
         let recovery = recovery_ref.to_string();
         tokio::task::spawn_blocking(move || {
-            this.run_sql(None, &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)))?;
+            this.run_sql(
+                None,
+                &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)),
+            )?;
             this.clone_logical(&recovery, &target)
         })
         .await
@@ -277,7 +283,10 @@ impl DatabaseEngine for MysqlEngine {
         let this = self.clone();
         let target = storage_ref.to_string();
         tokio::task::spawn_blocking(move || {
-            this.run_sql(None, &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)))?;
+            this.run_sql(
+                None,
+                &format!("DROP DATABASE IF EXISTS {}", quote_ident(&target)),
+            )?;
             Ok(())
         })
         .await

@@ -79,7 +79,10 @@ fn parse_rails_source(root: &Path) -> Option<(String, String, String)> {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("database:") {
             let candidate = rest.trim().trim_matches('"').trim_matches('\'');
-            if candidate.ends_with(".sqlite3") || candidate.ends_with(".sqlite") || candidate.ends_with(".db") {
+            if candidate.ends_with(".sqlite3")
+                || candidate.ends_with(".sqlite")
+                || candidate.ends_with(".db")
+            {
                 let resolved = root.join(candidate);
                 if resolved.exists() {
                     return Some((

@@ -63,10 +63,10 @@ pub fn list_active_worktrees(cwd: &Path) -> Result<Vec<PathBuf>, CoreError> {
     let raw = run_git(cwd, &["worktree", "list", "--porcelain"])?;
     let mut paths = Vec::new();
     for line in raw.lines() {
-        if let Some(path_str) = line.strip_prefix("worktree ") {
-            if let Ok(canon) = fs::canonicalize(path_str.trim()) {
-                paths.push(canon);
-            }
+        if let Some(path_str) = line.strip_prefix("worktree ")
+            && let Ok(canon) = fs::canonicalize(path_str.trim())
+        {
+            paths.push(canon);
         }
     }
     Ok(paths)

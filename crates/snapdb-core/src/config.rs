@@ -21,8 +21,7 @@ pub struct RepoConfig {
 impl RepoConfig {
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let raw = fs::read_to_string(path).map_err(|_| CoreError::NotInitialized)?;
-        toml::from_str(&raw)
-            .map_err(|e| CoreError::Usage(format!("malformed config.toml: {e}")))
+        toml::from_str(&raw).map_err(|e| CoreError::Usage(format!("malformed config.toml: {e}")))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {

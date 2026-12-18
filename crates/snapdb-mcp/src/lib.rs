@@ -2,15 +2,15 @@ pub mod protocol;
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use snapdb_core::pointers::active_pointer_path;
 use snapdb_core::{CoreError, SnapDb};
 use snapdb_diff::{DiffOptions, GuardrailPolicy, RowDiffOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::{
-    resource_definitions, tool_definitions, JsonRpcRequest, JsonRpcResponse, ERR_INTERNAL,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE,
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE, JsonRpcRequest,
+    JsonRpcResponse, resource_definitions, tool_definitions,
 };
 
 pub async fn serve_stdio(repo_path: PathBuf) -> Result<(), CoreError> {
@@ -94,10 +94,7 @@ async fn handle_tool_call(repo_path: &Path, id: Value, params: Value) -> JsonRpc
 
     let result = match name {
         "snapdb_status" => {
-            let verify = args
-                .get("verify")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(false);
             snapdb
                 .status(verify)
                 .await
@@ -157,14 +154,8 @@ async fn handle_tool_call(repo_path: &Path, id: Value, params: Value) -> JsonRpc
             };
             let base = args.get("base").and_then(Value::as_str);
             let target = args.get("target").and_then(Value::as_str);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(25) as usize;
-            let offset = args
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             snapdb
                 .diff_table_rows_page(table, base, target, offset, limit)
                 .await
@@ -191,10 +182,7 @@ async fn handle_tool_call(repo_path: &Path, id: Value, params: Value) -> JsonRpc
                     "missing required argument 'snapshot_label'".to_string(),
                 );
             };
-            let force = args
-                .get("force")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             snapdb
                 .rewind(Some(label), force)
                 .await
@@ -241,13 +229,9 @@ async fn handle_resource_read(repo_path: &Path, id: Value, params: Value) -> Jso
             let ptr_path = active_pointer_path(&snapdb.git.snapdb_dir, &snapdb.git.worktree_id);
             std::fs::read_to_string(&ptr_path).map_err(CoreError::from)
         }
-        "snapdb://schema/current" => snapdb
-            .introspect_active_schema()
-            .await
-            .and_then(|s| {
-                serde_json::to_string_pretty(&s)
-                    .map_err(|e| CoreError::Usage(e.to_string()))
-            }),
+        "snapdb://schema/current" => snapdb.introspect_active_schema().await.and_then(|s| {
+            serde_json::to_string_pretty(&s).map_err(|e| CoreError::Usage(e.to_string()))
+        }),
         "snapdb://snapshots" => snapdb.log(50).and_then(|entries| {
             serde_json::to_string_pretty(&entries).map_err(|e| CoreError::Usage(e.to_string()))
         }),

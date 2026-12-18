@@ -158,20 +158,33 @@ fn temp_sibling_path(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"))
 }
 
-fn sync_and_commit(tmp_dst: &Path, dst: &Path) -> Result<(), CowError> {
-    let mut perms = fs::metadata(tmp_dst)
-        .map_err(|source| CowError::Io {
-            path: tmp_dst.to_path_buf(),
-            source,
-        })?
-        .permissions();
+fn make_owner_writable(path: &Path) -> Result<(), CowError> {
+    let meta = fs::metadata(path).map_err(|source| CowError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut perms = meta.permissions();
     if perms.readonly() {
-        perms.set_readonly(false);
-        fs::set_permissions(tmp_dst, perms).map_err(|source| CowError::Io {
-            path: tmp_dst.to_path_buf(),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o644);
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+        }
+        fs::set_permissions(path, perms).map_err(|source| CowError::Io {
+            path: path.to_path_buf(),
             source,
         })?;
     }
+    Ok(())
+}
+
+fn sync_and_commit(tmp_dst: &Path, dst: &Path) -> Result<(), CowError> {
+    make_owner_writable(tmp_dst)?;
 
     let file = OpenOptions::new()
         .read(true)
@@ -210,9 +223,7 @@ mod tests {
         let cap = backend.probe(dir.path()).expect("probe");
 
         assert_eq!(cap.supports_cow, cap.method.is_cow());
-        let remaining: Vec<_> = fs::read_dir(dir.path())
-            .expect("read_dir")
-            .collect();
+        let remaining: Vec<_> = fs::read_dir(dir.path()).expect("read_dir").collect();
         assert!(remaining.is_empty());
     }
 

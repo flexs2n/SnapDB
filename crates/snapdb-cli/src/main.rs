@@ -1,18 +1,18 @@
 mod output;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::{generate, Shell};
+use clap_complete::{Shell, generate};
 use serde_json::json;
 use snapdb_core::{
-    BranchSource, CiRunOptions, CoreError, EventSink, InitOptions, RunOptions, SnapDb, EXIT_OK,
-    EXIT_RUNTIME_ERR,
+    BranchSource, CiRunOptions, CoreError, EXIT_OK, EXIT_RUNTIME_ERR, EventSink, InitOptions,
+    RunOptions, SnapDb,
 };
 use snapdb_diff::{
-    format_markdown, format_sql_patch, format_terminal, DiffOptions, GuardrailPolicy,
-    RowDiffOptions,
+    DiffOptions, GuardrailPolicy, RowDiffOptions, format_markdown, format_sql_patch,
+    format_terminal,
 };
 
 use crate::output::{print_error, print_json_ok};
@@ -234,7 +234,7 @@ async fn main() -> ExitCode {
 
 async fn dispatch(
     command: Commands,
-    cwd: &PathBuf,
+    cwd: &Path,
     as_json: bool,
     events: &EventSink,
 ) -> Result<i32, CoreError> {
@@ -592,7 +592,7 @@ async fn dispatch(
             Ok(EXIT_OK)
         }
         Commands::Mcp => {
-            snapdb_mcp::serve_stdio(cwd.clone()).await?;
+            snapdb_mcp::serve_stdio(cwd.to_path_buf()).await?;
             Ok(EXIT_OK)
         }
         Commands::Export {

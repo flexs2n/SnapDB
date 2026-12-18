@@ -4,9 +4,9 @@ use snapdb_cow::FsCapability;
 use snapdb_engine::DatabaseEngine;
 use ulid::Ulid;
 
+use crate::CoreError;
 use crate::catalog::Catalog;
 use crate::guard::ScopeGuard;
-use crate::CoreError;
 
 pub fn ensure_no_incomplete_ops(catalog: &Catalog) -> Result<(), CoreError> {
     let ops = catalog.incomplete_ops()?;
@@ -19,55 +19,71 @@ pub fn ensure_no_incomplete_ops(catalog: &Catalog) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub struct RewindRequest<'a> {
+    pub snapdb_dir: &'a Path,
+    pub target_branch_id: &'a str,
+    pub target_storage_ref: &'a str,
+    pub snapshot_storage_ref: &'a str,
+    pub fs_cap: &'a FsCapability,
+    pub force: bool,
+}
+
 pub async fn execute_rewind(
-    snapdb_dir: &Path,
     catalog: &Catalog,
     engine: &dyn DatabaseEngine,
-    target_branch_id: &str,
-    target_storage_ref: &str,
-    snapshot_storage_ref: &str,
-    fs_cap: &FsCapability,
-    force: bool,
+    req: RewindRequest<'_>,
 ) -> Result<String, CoreError> {
     ensure_no_incomplete_ops(catalog)?;
 
-    if !force {
-        let blockers = engine.active_connections(target_storage_ref).await?;
+    if !req.force {
+        let blockers = engine.active_connections(req.target_storage_ref).await?;
         if !blockers.is_empty() {
             return Err(CoreError::ActiveConnections {
-                target: target_storage_ref.to_string(),
+                target: req.target_storage_ref.to_string(),
                 blockers,
             });
         }
     }
 
-    engine.health_check(snapshot_storage_ref).await?;
+    engine.health_check(req.snapshot_storage_ref).await?;
 
     let op_id = format!("op_{}", Ulid::new().to_string().to_lowercase());
-    let recovery_ref = build_recovery_ref(snapdb_dir, engine.engine_name(), &op_id);
+    let recovery_ref = build_recovery_ref(req.snapdb_dir, engine.engine_name(), &op_id);
 
-    catalog.begin_op(&op_id, "rewind", target_branch_id, "STARTED", Some(&recovery_ref))?;
+    catalog.begin_op(
+        &op_id,
+        "rewind",
+        req.target_branch_id,
+        "STARTED",
+        Some(&recovery_ref),
+    )?;
 
     let guard_op_id = op_id.clone();
-    let meta_path = snapdb_dir.join("meta.db");
+    let meta_path = req.snapdb_dir.join("meta.db");
     let guard = ScopeGuard::new(move || {
         if let Ok(cat) = Catalog::open(&meta_path) {
-            let _ = cat.update_op_status(&guard_op_id, "FAILED", None, Some("aborted before commit"));
+            let _ =
+                cat.update_op_status(&guard_op_id, "FAILED", None, Some("aborted before commit"));
         }
     });
 
     catalog.update_op_status(&op_id, "PRESERVING", Some(&recovery_ref), None)?;
     engine
-        .preserve_target(target_storage_ref, &recovery_ref)
+        .preserve_target(req.target_storage_ref, &recovery_ref)
         .await?;
 
     catalog.update_op_status(&op_id, "SWAPPING", Some(&recovery_ref), None)?;
     if let Err(swap_err) = engine
-        .swap_from_snapshot(target_storage_ref, snapshot_storage_ref, fs_cap, force)
+        .swap_from_snapshot(
+            req.target_storage_ref,
+            req.snapshot_storage_ref,
+            req.fs_cap,
+            req.force,
+        )
         .await
     {
         let _ = engine
-            .restore_recovery(target_storage_ref, &recovery_ref)
+            .restore_recovery(req.target_storage_ref, &recovery_ref)
             .await;
         catalog.update_op_status(
             &op_id,
@@ -85,9 +101,9 @@ pub async fn execute_rewind(
     }
 
     catalog.update_op_status(&op_id, "VERIFYING", Some(&recovery_ref), None)?;
-    if let Err(health_err) = engine.health_check(target_storage_ref).await {
+    if let Err(health_err) = engine.health_check(req.target_storage_ref).await {
         let _ = engine
-            .restore_recovery(target_storage_ref, &recovery_ref)
+            .restore_recovery(req.target_storage_ref, &recovery_ref)
             .await;
         catalog.update_op_status(
             &op_id,

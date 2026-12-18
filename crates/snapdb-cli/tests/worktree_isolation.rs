@@ -57,11 +57,7 @@ fn active_db_path(wt: &Path) -> PathBuf {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
-    PathBuf::from(
-        parsed["data"]["storage_ref"]
-            .as_str()
-            .expect("storage_ref"),
-    )
+    PathBuf::from(parsed["data"]["storage_ref"].as_str().expect("storage_ref"))
 }
 
 #[test]
@@ -95,9 +91,18 @@ fn three_worktree_isolation_diff_guardrails_and_rewind() {
     let wt_a = workspace.path().join("wt-a");
     let wt_b = workspace.path().join("wt-b");
     let wt_c = workspace.path().join("wt-c");
-    run_git(&main_repo, &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()]);
-    run_git(&main_repo, &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()]);
-    run_git(&main_repo, &["worktree", "add", "-b", "feat/c", wt_c.to_str().unwrap()]);
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
+    );
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
+    );
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/c", wt_c.to_str().unwrap()],
+    );
 
     let db_a = active_db_path(&wt_a);
     let db_b = active_db_path(&wt_b);
@@ -111,7 +116,9 @@ fn three_worktree_isolation_diff_guardrails_and_rewind() {
 
     {
         let conn_a = Connection::open(&db_a).expect("open a");
-        conn_a.execute_batch("DROP TABLE users;").expect("drop users");
+        conn_a
+            .execute_batch("DROP TABLE users;")
+            .expect("drop users");
     }
 
     let diff_fail = run_snapdb(&wt_a, &["diff", "--fail-on-destructive", "--json"]);

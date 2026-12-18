@@ -22,5 +22,5 @@ pub use ops::{
     DoctorReport, InitOptions, InitResult, LogEntry, PromoteResult, PruneReport, RefreshBaseResult,
     RewindPreview, RunOptions, RunResult, SnapDb, StatusReport, TableRowsPage,
 };
-pub use orm::{detect_orms, DetectedOrm};
+pub use orm::{DetectedOrm, detect_orms};
 pub use pointers::ActivePointer;

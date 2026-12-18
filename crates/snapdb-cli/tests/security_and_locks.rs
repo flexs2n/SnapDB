@@ -48,7 +48,10 @@ fn refuses_remote_host_with_exit_code_4() {
 
     assert_eq!(out.status.code(), Some(4));
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(parsed["error"]["code"], Value::String("REMOTE_HOST_REFUSED".to_string()));
+    assert_eq!(
+        parsed["error"]["code"],
+        Value::String("REMOTE_HOST_REFUSED".to_string())
+    );
 }
 
 #[test]

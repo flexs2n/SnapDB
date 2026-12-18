@@ -22,18 +22,18 @@ pub fn pack_snap_archive(
     manifest: &BundleManifest,
     out_path: &Path,
 ) -> Result<(), AnonymizeError> {
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     let out_file = File::create(out_path)?;
     let encoder = zstd::stream::write::Encoder::new(out_file, 3)?;
     let mut tar = Builder::new(encoder);
 
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| AnonymizeError::Archive(e.to_string()))?;
+    let manifest_bytes =
+        serde_json::to_vec_pretty(manifest).map_err(|e| AnonymizeError::Archive(e.to_string()))?;
     let mut header = tar::Header::new_gnu();
     header.set_size(manifest_bytes.len() as u64);
     header.set_mode(0o644);

@@ -39,14 +39,14 @@ fn detect_os_open_handles(db_path: &Path) -> Result<Vec<ConnectionBlocker>, Engi
             .write(true)
             .share_mode(0)
             .open(&path);
-        if let Err(err) = open_res {
-            if err.raw_os_error() == Some(32) {
-                blockers.push(ConnectionBlocker {
-                    pid: 0,
-                    application_name: Some(path.display().to_string()),
-                    state: Some("open_file_handle".to_string()),
-                });
-            }
+        if let Err(err) = open_res
+            && err.raw_os_error() == Some(32)
+        {
+            blockers.push(ConnectionBlocker {
+                pid: 0,
+                application_name: Some(path.display().to_string()),
+                state: Some("open_file_handle".to_string()),
+            });
         }
     }
     Ok(blockers)

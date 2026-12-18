@@ -5,8 +5,8 @@ use std::process;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::strip_fenced_block;
 use crate::CoreError;
+use crate::git::strip_fenced_block;
 
 const ENV_START: &str = "# >>> snapdb >>>";
 const ENV_END: &str = "# <<< snapdb <<<";

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 fn snapdb_bin() -> PathBuf {
@@ -102,7 +102,10 @@ fn mcp_stdio_server_handles_tools_and_resources_end_to_end() {
 
     assert_eq!(responses.len(), 6);
     assert_eq!(responses[0]["id"], json!(1));
-    assert_eq!(responses[0]["result"]["serverInfo"]["name"], json!("snapdb"));
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["name"],
+        json!("snapdb")
+    );
 
     let tools = responses[1]["result"]["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 7);

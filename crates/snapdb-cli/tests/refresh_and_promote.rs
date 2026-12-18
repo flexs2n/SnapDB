@@ -39,9 +39,16 @@ fn refresh_base_clears_staleness_and_promote_updates_main_with_backup() {
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("migrations")).expect("mkdir migrations");
     std::fs::create_dir_all(repo.join("prisma")).expect("mkdir prisma");
-    std::fs::write(repo.join("migrations/001_init.sql"), "CREATE TABLE t(id INT);\n").expect("mig");
-    std::fs::write(repo.join("prisma/schema.prisma"), "datasource db { provider = \"sqlite\" }\n")
-        .expect("prisma");
+    std::fs::write(
+        repo.join("migrations/001_init.sql"),
+        "CREATE TABLE t(id INT);\n",
+    )
+    .expect("mig");
+    std::fs::write(
+        repo.join("prisma/schema.prisma"),
+        "datasource db { provider = \"sqlite\" }\n",
+    )
+    .expect("prisma");
 
     run_git(&repo, &["init", "-b", "main"]);
     run_git(&repo, &["config", "user.email", "dev@snapdb.local"]);
@@ -99,8 +106,15 @@ fn refresh_base_clears_staleness_and_promote_updates_main_with_backup() {
     }
 
     let promoted = run_snapdb_json(&repo, &["promote", "feat-promote", "--json"]);
-    assert_eq!(promoted["data"]["target_branch"], Value::String("main".to_string()));
-    assert!(promoted["data"]["pre_promote_snapshot_id"].as_str().is_some());
+    assert_eq!(
+        promoted["data"]["target_branch"],
+        Value::String("main".to_string())
+    );
+    assert!(
+        promoted["data"]["pre_promote_snapshot_id"]
+            .as_str()
+            .is_some()
+    );
 
     let main_count: i64 = Connection::open(&main_db)
         .expect("reopen main")

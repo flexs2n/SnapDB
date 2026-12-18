@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use snapdb_core::ActivePointer;
 use thiserror::Error;
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::{AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{RwLock, watch};
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -200,7 +200,9 @@ mod tests {
         let ptr_path = dir.path().join("active.json");
         write_pointer(&ptr_path, "main");
 
-        let backend = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let backend = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind backend");
         let backend_addr = backend.local_addr().expect("backend addr");
         let (captured_tx, captured_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
 

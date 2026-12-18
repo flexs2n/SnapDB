@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use snapdb_cow::{FsCapability, OsCowBackend};
 use snapdb_engine::{
-    validate_local_dsn, BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine,
-    EngineError, SchemaIr, SnapshotReceipt, TableIr,
+    BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine, EngineError, SchemaIr,
+    SnapshotReceipt, TableIr, validate_local_dsn,
 };
 use tokio_postgres::{Client, NoTls};
 use url::Url;
@@ -79,8 +79,8 @@ impl PostgresEngine {
         let data_dir = query_data_directory(admin).await;
         match data_dir {
             Some(pg_data) if Path::new(&pg_data).exists() => {
-                let same_fs = OsCowBackend::same_mount(Path::new(&pg_data), &self.probe_dir)
-                    .unwrap_or(false);
+                let same_fs =
+                    OsCowBackend::same_mount(Path::new(&pg_data), &self.probe_dir).unwrap_or(false);
                 if same_fs && fs_cap.supports_cow {
                     Ok((Some("clone"), "pg_clone"))
                 } else {

@@ -44,7 +44,13 @@ fn export_anonymizes_and_import_verifies_checksum() {
     }
 
     let init = Command::new(snapdb_bin())
-        .args(["init", "--no-hook", "--source", &src_db.to_string_lossy(), "--json"])
+        .args([
+            "init",
+            "--no-hook",
+            "--source",
+            &src_db.to_string_lossy(),
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .expect("init");
@@ -52,7 +58,12 @@ fn export_anonymizes_and_import_verifies_checksum() {
 
     let bundle_path = dir.path().join("bug.snap");
     let refused = Command::new(snapdb_bin())
-        .args(["export", "--output", &bundle_path.to_string_lossy(), "--json"])
+        .args([
+            "export",
+            "--output",
+            &bundle_path.to_string_lossy(),
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .expect("refused export");

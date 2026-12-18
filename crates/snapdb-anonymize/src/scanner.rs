@@ -43,8 +43,10 @@ fn compile_patterns() -> Vec<(&'static str, Regex)> {
         ),
         (
             "secret_token",
-            Regex::new(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,})\b")
-                .expect("token regex"),
+            Regex::new(
+                r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,})\b",
+            )
+            .expect("token regex"),
         ),
     ]
 }

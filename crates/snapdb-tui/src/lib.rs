@@ -4,7 +4,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event, KeyCode};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use snapdb_core::{BranchSummary, CoreError, LogEntry, SnapDb, StatusReport};
-use snapdb_diff::{format_terminal, DiffOptions, GuardrailPolicy};
+use snapdb_diff::{DiffOptions, GuardrailPolicy, format_terminal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePane {
@@ -127,55 +127,55 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
     loop {
         terminal.draw(|frame| render(frame, &mut app))?;
 
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if let Some(target_snap) = app.confirm_rewind.clone() {
-                    app.confirm_rewind = None;
-                    if key.code == KeyCode::Char('y') {
-                        match snapdb.rewind(Some(&target_snap), false).await {
-                            Ok(op_id) => {
+        if event::poll(Duration::from_millis(200))?
+            && let Event::Key(key) = event::read()?
+        {
+            if let Some(target_snap) = app.confirm_rewind.clone() {
+                app.confirm_rewind = None;
+                if key.code == KeyCode::Char('y') {
+                    match snapdb.rewind(Some(&target_snap), false).await {
+                        Ok(op_id) => {
+                            app = load_state(snapdb).await?;
+                            app.banner = Some(format!("Rewound to {target_snap} ({op_id})"));
+                        }
+                        Err(err) => {
+                            app.banner = Some(format!("Rewind failed: {err}"));
+                        }
+                    }
+                } else {
+                    app.banner = Some("Rewind cancelled".to_string());
+                }
+                continue;
+            }
+
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Down | KeyCode::Char('j') => app.move_down(),
+                KeyCode::Up | KeyCode::Char('k') => app.move_up(),
+                KeyCode::Tab => app.toggle_pane(),
+                KeyCode::Enter if app.active_pane == ActivePane::Branches => {
+                    if let Some(br) = app.selected_branch().cloned() {
+                        match snapdb.switch(&br.name) {
+                            Ok(_) => {
                                 app = load_state(snapdb).await?;
-                                app.banner = Some(format!("Rewound to {target_snap} ({op_id})"));
+                                app.banner = Some(format!("Switched to branch '{}'", br.name));
                             }
                             Err(err) => {
-                                app.banner = Some(format!("Rewind failed: {err}"));
-                            }
-                        }
-                    } else {
-                        app.banner = Some("Rewind cancelled".to_string());
-                    }
-                    continue;
-                }
-
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Down | KeyCode::Char('j') => app.move_down(),
-                    KeyCode::Up | KeyCode::Char('k') => app.move_up(),
-                    KeyCode::Tab => app.toggle_pane(),
-                    KeyCode::Enter if app.active_pane == ActivePane::Branches => {
-                        if let Some(br) = app.selected_branch().cloned() {
-                            match snapdb.switch(&br.name) {
-                                Ok(_) => {
-                                    app = load_state(snapdb).await?;
-                                    app.banner = Some(format!("Switched to branch '{}'", br.name));
-                                }
-                                Err(err) => {
-                                    app.banner = Some(format!("Switch failed: {err}"));
-                                }
+                                app.banner = Some(format!("Switch failed: {err}"));
                             }
                         }
                     }
-                    KeyCode::Char('r') if app.active_pane == ActivePane::Snapshots => {
-                        if let Some(snap) = app.selected_snapshot() {
-                            let target = snap
-                                .label
-                                .clone()
-                                .unwrap_or_else(|| snap.snapshot_id.clone());
-                            app.confirm_rewind = Some(target);
-                        }
-                    }
-                    _ => {}
                 }
+                KeyCode::Char('r') if app.active_pane == ActivePane::Snapshots => {
+                    if let Some(snap) = app.selected_snapshot() {
+                        let target = snap
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| snap.snapshot_id.clone());
+                        app.confirm_rewind = Some(target);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -188,7 +188,12 @@ async fn load_state(snapdb: &SnapDb) -> Result<AppState, CoreError> {
     let branches = snapdb.list()?;
     let snapshots = snapdb.log(50)?;
     let diff_text = match snapdb
-        .diff(None, None, &DiffOptions::default(), &GuardrailPolicy::default())
+        .diff(
+            None,
+            None,
+            &DiffOptions::default(),
+            &GuardrailPolicy::default(),
+        )
         .await
     {
         Ok(report) => format_terminal(&report),

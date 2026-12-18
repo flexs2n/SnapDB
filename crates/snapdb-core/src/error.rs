@@ -28,7 +28,9 @@ pub enum CoreError {
     },
     #[error("remote database host refused by localhost guardrail: {0}")]
     RemoteHostRefused(String),
-    #[error("unresolved crash recovery state detected (op '{op_id}' in status '{status}'); run 'snapdb recover'")]
+    #[error(
+        "unresolved crash recovery state detected (op '{op_id}' in status '{status}'); run 'snapdb recover'"
+    )]
     CrashRecoveryRequired { op_id: String, status: String },
     #[error("diff guardrail assertion failed")]
     DiffGuardrailFailed(Vec<GuardrailViolation>),

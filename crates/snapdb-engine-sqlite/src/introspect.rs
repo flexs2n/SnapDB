@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use rusqlite::types::ValueRef;
 use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 use snapdb_engine::{
     CanonicalRow, CanonicalValue, ColumnIr, EngineError, ForeignKeyIr, IndexIr, SchemaIr, TableIr,
 };
@@ -86,12 +86,7 @@ pub fn fetch_pk_chunk(
         let pk = table
             .primary_key
             .iter()
-            .map(|pk_col| {
-                values
-                    .get(pk_col)
-                    .cloned()
-                    .unwrap_or(CanonicalValue::Null)
-            })
+            .map(|pk_col| values.get(pk_col).cloned().unwrap_or(CanonicalValue::Null))
             .collect();
 
         rows.push(CanonicalRow { pk, values });
@@ -215,7 +210,10 @@ fn load_indexes(
     Ok(indexes)
 }
 
-fn load_foreign_keys(conn: &Connection, table_name: &str) -> Result<Vec<ForeignKeyIr>, EngineError> {
+fn load_foreign_keys(
+    conn: &Connection,
+    table_name: &str,
+) -> Result<Vec<ForeignKeyIr>, EngineError> {
     let sql = format!("PRAGMA foreign_key_list({})", quote_ident(table_name));
     let mut stmt = conn
         .prepare(&sql)

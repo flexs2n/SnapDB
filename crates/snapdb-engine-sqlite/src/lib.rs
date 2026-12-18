@@ -241,8 +241,8 @@ fn run_online_backup(src: &Path, dst: &Path) -> Result<(), EngineError> {
     let src_conn = open_readonly(src)?;
     let mut dst_conn = Connection::open(dst).map_err(|e| EngineError::Backend(e.to_string()))?;
     {
-        let backup =
-            Backup::new(&src_conn, &mut dst_conn).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let backup = Backup::new(&src_conn, &mut dst_conn)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         backup
             .run_to_completion(100, Duration::from_millis(5), None)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -298,7 +298,16 @@ fn set_writable(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(0o644);
+            }
+            #[cfg(not(unix))]
+            {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+            }
             let _ = fs::set_permissions(path, perms);
         }
     }
@@ -345,11 +354,7 @@ mod tests {
             method: CloneMethod::FallbackCopy,
         };
         engine
-            .create_branch(
-                &snap.to_string_lossy(),
-                &branch.to_string_lossy(),
-                &fs_cap,
-            )
+            .create_branch(&snap.to_string_lossy(), &branch.to_string_lossy(), &fs_cap)
             .await
             .expect("branch");
 

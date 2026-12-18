@@ -86,7 +86,12 @@ pub fn diff_schema(base: &SchemaIr, target: &SchemaIr) -> Vec<SchemaChange> {
 fn diff_table(base: &TableIr, target: &TableIr, changes: &mut Vec<SchemaChange>) {
     diff_columns(&base.name, &base.columns, &target.columns, changes);
     diff_indexes(&base.name, &base.indexes, &target.indexes, changes);
-    diff_foreign_keys(&base.name, &base.foreign_keys, &target.foreign_keys, changes);
+    diff_foreign_keys(
+        &base.name,
+        &base.foreign_keys,
+        &target.foreign_keys,
+        changes,
+    );
 }
 
 fn diff_columns(

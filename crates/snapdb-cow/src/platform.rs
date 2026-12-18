@@ -22,7 +22,8 @@ fn native_clone_impl(src: &Path, dst: &Path) -> Result<Option<CloneMethod>, CowE
     use std::os::unix::ffi::OsStrExt;
 
     unsafe extern "C" {
-        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
     }
 
     let c_src = CString::new(src.as_os_str().as_bytes())

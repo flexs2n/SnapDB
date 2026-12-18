@@ -80,7 +80,9 @@ pub async fn diff_table_rows(
         });
     }
 
-    let base_count = engine.estimate_row_count(base_ref, &base_table.name).await?;
+    let base_count = engine
+        .estimate_row_count(base_ref, &base_table.name)
+        .await?;
     let target_count = engine
         .estimate_row_count(target_ref, &target_table.name)
         .await?;

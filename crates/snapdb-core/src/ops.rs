@@ -6,34 +6,34 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
 use snapdb_diff::{
-    compact_one_line_summary, compute_diff, evaluate_guardrails, DiffOptions, DiffReport,
-    GuardrailPolicy, RowChange, RowDiffOptions, TableRowDiff,
+    DiffOptions, DiffReport, GuardrailPolicy, RowChange, RowDiffOptions, TableRowDiff,
+    compact_one_line_summary, compute_diff, evaluate_guardrails,
 };
-use snapdb_engine::{validate_local_dsn, ConnectionBlocker, DatabaseEngine, SchemaIr};
+use snapdb_engine::{ConnectionBlocker, DatabaseEngine, SchemaIr, validate_local_dsn};
 use snapdb_engine_duckdb::DuckDbEngine;
-use snapdb_engine_mysql::{
-    extract_mysql_database_name, rewrite_mysql_dsn_database, MysqlEngine,
-};
+use snapdb_engine_mysql::{MysqlEngine, extract_mysql_database_name, rewrite_mysql_dsn_database};
 use snapdb_engine_postgres::{
-    detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database, PostgresEngine,
+    PostgresEngine, detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database,
 };
 use snapdb_engine_sqlite::SqliteEngine;
 use ulid::Ulid;
 
-use crate::catalog::{now_epoch_ms, BranchRecord, Catalog, SnapshotRecord};
+use crate::CoreError;
+use crate::catalog::{BranchRecord, Catalog, SnapshotRecord, now_epoch_ms};
 use crate::config::RepoConfig;
 use crate::git::{
-    compute_migration_hash, compute_repo_short_id, ensure_gitignore_entry,
+    GitContext, compute_migration_hash, compute_repo_short_id, ensure_gitignore_entry,
     install_post_checkout_hook, is_post_checkout_hook_installed, list_active_worktrees,
-    resolve_git_context, uninstall_post_checkout_hook, GitContext,
+    resolve_git_context, uninstall_post_checkout_hook,
 };
 use crate::guard::CredentialGuard;
-use crate::orm::{detect_orms, discover_orm_database_source, DetectedOrm};
+use crate::orm::{DetectedOrm, detect_orms, discover_orm_database_source};
 use crate::pointers::{
-    scaffold_agent_instructions, write_active_pointer, write_worktree_env_files, ActivePointer,
+    ActivePointer, scaffold_agent_instructions, write_active_pointer, write_worktree_env_files,
 };
-use crate::rewind::{ensure_no_incomplete_ops, execute_rewind, recover_incomplete_ops};
-use crate::CoreError;
+use crate::rewind::{
+    RewindRequest, ensure_no_incomplete_ops, execute_rewind, recover_incomplete_ops,
+};
 
 #[derive(Debug, Clone)]
 pub struct InitOptions {
@@ -265,10 +265,7 @@ impl SnapDb {
         };
         catalog.insert_snapshot(&snap_rec)?;
 
-        let main_branch_name = git
-            .git_branch
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
+        let main_branch_name = git.git_branch.clone().unwrap_or_else(|| "main".to_string());
         let branch_id = format!("br_{}", Ulid::new().to_string().to_lowercase());
         let branch_storage = build_branch_storage_ref(&git, &config.engine, &branch_id);
         let branch_receipt = engine
@@ -410,9 +407,7 @@ impl SnapDb {
     pub fn log(&self, limit: usize) -> Result<Vec<LogEntry>, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let active_id = self.active_branch().ok().map(|b| b.branch_id);
-        let snaps = self
-            .catalog
-            .list_snapshots(active_id.as_deref(), limit)?;
+        let snaps = self.catalog.list_snapshots(active_id.as_deref(), limit)?;
         Ok(snaps
             .into_iter()
             .map(|s| LogEntry {
@@ -482,11 +477,11 @@ impl SnapDb {
                     .ok_or_else(|| CoreError::NotFound(wt_path.display().to_string()))?;
                 let other_br_id = other_wt
                     .active_branch_id
-                    .ok_or_else(|| CoreError::NotFound(other_git.worktree_id))?;
+                    .ok_or(CoreError::NotFound(other_git.worktree_id))?;
                 let other_br = self
                     .catalog
                     .get_branch_by_id(&other_br_id)?
-                    .ok_or_else(|| CoreError::NotFound(other_br_id))?;
+                    .ok_or(CoreError::NotFound(other_br_id))?;
                 let snap = self
                     .capture_snapshot_from(
                         &other_br.storage_ref,
@@ -530,7 +525,7 @@ impl SnapDb {
         let branch = self
             .catalog
             .get_branch_by_name(&sanitized)?
-            .ok_or_else(|| CoreError::NotFound(sanitized))?;
+            .ok_or(CoreError::NotFound(sanitized))?;
         self.bind_worktree_to_branch(&branch)?;
         Ok(branch)
     }
@@ -601,7 +596,11 @@ impl SnapDb {
         Ok(report)
     }
 
-    pub async fn rewind(&self, target_label: Option<&str>, force: bool) -> Result<String, CoreError> {
+    pub async fn rewind(
+        &self,
+        target_label: Option<&str>,
+        force: bool,
+    ) -> Result<String, CoreError> {
         let branch = self.active_branch()?;
         let snap = match target_label {
             Some(lbl) => self
@@ -617,14 +616,16 @@ impl SnapDb {
 
         let fs_cap = self.fs_capability()?;
         execute_rewind(
-            &self.git.snapdb_dir,
             &self.catalog,
             self.engine.as_ref(),
-            &branch.branch_id,
-            &branch.storage_ref,
-            &snap.storage_ref,
-            &fs_cap,
-            force,
+            RewindRequest {
+                snapdb_dir: &self.git.snapdb_dir,
+                target_branch_id: &branch.branch_id,
+                target_storage_ref: &branch.storage_ref,
+                snapshot_storage_ref: &snap.storage_ref,
+                fs_cap: &fs_cap,
+                force,
+            },
         )
         .await
     }
@@ -728,14 +729,16 @@ impl SnapDb {
 
         let fs_cap = self.fs_capability()?;
         let op_id = execute_rewind(
-            &self.git.snapdb_dir,
             &self.catalog,
             self.engine.as_ref(),
-            &target_branch.branch_id,
-            &target_branch.storage_ref,
-            &promoted.storage_ref,
-            &fs_cap,
-            force,
+            RewindRequest {
+                snapdb_dir: &self.git.snapdb_dir,
+                target_branch_id: &target_branch.branch_id,
+                target_storage_ref: &target_branch.storage_ref,
+                snapshot_storage_ref: &promoted.storage_ref,
+                fs_cap: &fs_cap,
+                force,
+            },
         )
         .await?;
 
@@ -788,9 +791,9 @@ impl SnapDb {
         let branch = self.active_branch()?;
         let schema = self.engine.introspect_schema(&branch.storage_ref).await?;
         if let Ok(json_str) = serde_json::to_string(&schema) {
-            let _ = self
-                .catalog
-                .save_schema_cache(&branch.branch_id, &schema.blake3_hex(), &json_str);
+            let _ =
+                self.catalog
+                    .save_schema_cache(&branch.branch_id, &schema.blake3_hex(), &json_str);
         }
         Ok(schema)
     }
@@ -835,10 +838,7 @@ impl SnapDb {
 
         let mut worker_refs = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
-            let worker_id = format!(
-                "ci_w{idx}_{}",
-                Ulid::new().to_string().to_lowercase()
-            );
+            let worker_id = format!("ci_w{idx}_{}", Ulid::new().to_string().to_lowercase());
             let branch_ref = build_branch_storage_ref(&self.git, &self.config.engine, &worker_id);
             let receipt = self
                 .engine
@@ -1043,9 +1043,11 @@ impl SnapDb {
     async fn run_ephemeral(&self, opts: RunOptions) -> Result<RunResult, CoreError> {
         let active = self.active_branch()?;
         let temp_snap_id = format!("eph_snap_{}", Ulid::new().to_string().to_lowercase());
-        let temp_snap_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &temp_snap_id);
+        let temp_snap_ref =
+            build_snapshot_storage_ref(&self.git, &self.config.engine, &temp_snap_id);
         let temp_branch_id = format!("eph_br_{}", Ulid::new().to_string().to_lowercase());
-        let temp_branch_ref = build_branch_storage_ref(&self.git, &self.config.engine, &temp_branch_id);
+        let temp_branch_ref =
+            build_branch_storage_ref(&self.git, &self.config.engine, &temp_branch_id);
 
         let fs_cap = self.fs_capability()?;
         let snap_receipt = self
@@ -1117,14 +1119,12 @@ impl SnapDb {
             .map(sanitize_branch_name)
             .unwrap_or_else(|| self.git.worktree_id.clone());
 
-        if let Some(wt) = self.catalog.get_worktree(&self.git.worktree_id)? {
-            if let Some(active_id) = wt.active_branch_id {
-                if let Some(active_br) = self.catalog.get_branch_by_id(&active_id)? {
-                    if active_br.name == target_name {
-                        return Ok(Some(active_br));
-                    }
-                }
-            }
+        if let Some(wt) = self.catalog.get_worktree(&self.git.worktree_id)?
+            && let Some(active_id) = wt.active_branch_id
+            && let Some(active_br) = self.catalog.get_branch_by_id(&active_id)?
+            && active_br.name == target_name
+        {
+            return Ok(Some(active_br));
         }
 
         let branch = self
@@ -1218,11 +1218,15 @@ impl SnapDb {
             detail: if incomplete.is_empty() {
                 "no incomplete operations".to_string()
             } else {
-                format!("{} incomplete op(s); run 'snapdb recover'", incomplete.len())
+                format!(
+                    "{} incomplete op(s); run 'snapdb recover'",
+                    incomplete.len()
+                )
             },
         });
 
-        let mut hook_ok = is_post_checkout_hook_installed(&self.git.common_dir, &self.git.worktree_root);
+        let mut hook_ok =
+            is_post_checkout_hook_installed(&self.git.common_dir, &self.git.worktree_root);
         if !hook_ok && fix {
             self.hook_install(snapdb_bin)?;
             hook_ok = true;
@@ -1246,7 +1250,11 @@ impl SnapDb {
         checks.push(DoctorCheck {
             name: "filesystem_cow".to_string(),
             ok: true,
-            detail: format!("method={} supports_cow={}", fs_cap.method.as_str(), fs_cap.supports_cow),
+            detail: format!(
+                "method={} supports_cow={}",
+                fs_cap.method.as_str(),
+                fs_cap.supports_cow
+            ),
         });
 
         let stale = self.is_base_stale()?;
@@ -1292,18 +1300,18 @@ impl SnapDb {
             .ok_or_else(|| CoreError::NotFound("active branch".to_string()))?;
         self.catalog
             .get_branch_by_id(&branch_id)?
-            .ok_or_else(|| CoreError::NotFound(branch_id))
+            .ok_or(CoreError::NotFound(branch_id))
     }
 
     fn resolve_ref(&self, name: &str) -> Result<(String, String), CoreError> {
-        if let Some(br) = self.catalog.get_branch_by_name(&sanitize_branch_name(name))? {
+        if let Some(br) = self
+            .catalog
+            .get_branch_by_name(&sanitize_branch_name(name))?
+        {
             return Ok((br.name, br.storage_ref));
         }
         if let Some(snap) = self.catalog.find_snapshot(name)? {
-            return Ok((
-                snap.label.unwrap_or(snap.snapshot_id),
-                snap.storage_ref,
-            ));
+            return Ok((snap.label.unwrap_or(snap.snapshot_id), snap.storage_ref));
         }
         Err(CoreError::NotFound(name.to_string()))
     }
@@ -1554,10 +1562,10 @@ fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
-            }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
         }
     }
     None

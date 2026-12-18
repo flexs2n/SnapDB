@@ -24,9 +24,7 @@ pub fn format_terminal(report: &DiffReport) -> String {
                     deleted,
                     ..
                 } => {
-                    out.push_str(&format!(
-                        "  {table}: +{inserted} ~{modified} -{deleted}\n"
-                    ));
+                    out.push_str(&format!("  {table}: +{inserted} ~{modified} -{deleted}\n"));
                 }
                 TableRowDiff::Skipped { table, reason } => {
                     out.push_str(&format!("  {table}: skipped ({reason:?})\n"));
@@ -40,7 +38,10 @@ pub fn format_terminal(report: &DiffReport) -> String {
 
 pub fn format_markdown(report: &DiffReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!("### SnapDB Diff: `{}` -> `{}`\n\n", report.base, report.target));
+    out.push_str(&format!(
+        "### SnapDB Diff: `{}` -> `{}`\n\n",
+        report.base, report.target
+    ));
 
     if report.schema_changes.is_empty() {
         out.push_str("**Schema:** No changes.\n\n");
@@ -99,9 +100,7 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 ));
             }
             SchemaChange::ColumnDropped { table, column } => {
-                lines.push(format!(
-                    "ALTER TABLE \"{table}\" DROP COLUMN \"{column}\";"
-                ));
+                lines.push(format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\";"));
             }
             SchemaChange::IndexAdded {
                 table,

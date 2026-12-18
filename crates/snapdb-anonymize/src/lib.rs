@@ -7,18 +7,20 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use thiserror::Error;
 
-pub use bundle::{pack_snap_archive, unpack_and_verify_snap, BundleManifest};
-pub use policy::{load_policy, AnonymizePolicy, ColumnRule, TablePolicy};
-pub use scanner::{scan_sqlite_for_pii, PiiFinding};
+pub use bundle::{BundleManifest, pack_snap_archive, unpack_and_verify_snap};
+pub use policy::{AnonymizePolicy, ColumnRule, TablePolicy, load_policy};
+pub use scanner::{PiiFinding, scan_sqlite_for_pii};
 
 #[derive(Debug, Error)]
 pub enum AnonymizeError {
-    #[error("export requires either '--policy <snapdb.anonymize.yaml>' or explicit '--no-anonymize'")]
+    #[error(
+        "export requires either '--policy <snapdb.anonymize.yaml>' or explicit '--no-anonymize'"
+    )]
     PolicyRequired,
     #[error("invalid anonymization policy: {0}")]
     Policy(String),

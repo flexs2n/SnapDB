@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use snapdb_engine::{DatabaseEngine, EngineError};
 
 pub use format::{compact_one_line_summary, format_markdown, format_sql_patch, format_terminal};
-pub use guardrail::{evaluate_guardrails, GuardrailPolicy, GuardrailViolation};
+pub use guardrail::{GuardrailPolicy, GuardrailViolation, evaluate_guardrails};
 pub use row_diff::{
-    diff_table_rows, merge_join_sorted_slices, ColumnDelta, RowChange, RowDiffOptions, TableRowDiff,
+    ColumnDelta, RowChange, RowDiffOptions, TableRowDiff, diff_table_rows, merge_join_sorted_slices,
 };
-pub use schema_diff::{diff_schema, SchemaChange};
+pub use schema_diff::{SchemaChange, diff_schema};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {
@@ -47,10 +47,10 @@ pub async fn compute_diff(
     let mut row_summary = Vec::new();
     if !opts.schema_only {
         for (name, base_table) in &base_schema.tables {
-            if let Some(filter) = &opts.table_filter {
-                if name != filter {
-                    continue;
-                }
+            if let Some(filter) = &opts.table_filter
+                && name != filter
+            {
+                continue;
             }
             if let Some(target_table) = target_schema.tables.get(name) {
                 let table_diff = diff_table_rows(

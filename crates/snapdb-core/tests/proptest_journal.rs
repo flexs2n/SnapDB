@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use rusqlite::Connection;
-use snapdb_core::catalog::{now_epoch_ms, BranchRecord, Catalog};
+use snapdb_core::catalog::{BranchRecord, Catalog, now_epoch_ms};
 use snapdb_core::rewind::{ensure_no_incomplete_ops, recover_incomplete_ops};
 use snapdb_engine_sqlite::SqliteEngine;
 use tempfile::tempdir;

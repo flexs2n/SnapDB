@@ -55,15 +55,7 @@ fn ephemeral_run_and_auto_rewind_protect_active_branch() {
     assert!(init.status.success());
 
     let eph = Command::new(snapdb_bin())
-        .args([
-            "run",
-            "--ephemeral",
-            "--json",
-            "--",
-            "cmd",
-            "/c",
-            "exit 0",
-        ])
+        .args(["run", "--ephemeral", "--json", "--", "cmd", "/c", "exit 0"])
         .current_dir(&repo)
         .output()
         .expect("ephemeral run");

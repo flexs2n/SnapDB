@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use snapdb_cow::{CloneMethod, FsCapability};
 
@@ -564,10 +564,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn get_schema_cache(
-        &self,
-        branch_id: &str,
-    ) -> Result<Option<(String, String)>, CoreError> {
+    pub fn get_schema_cache(&self, branch_id: &str) -> Result<Option<(String, String)>, CoreError> {
         self.conn
             .query_row(
                 "SELECT schema_blake3, schema_ir_json FROM schema_cache WHERE branch_id = ?1",
