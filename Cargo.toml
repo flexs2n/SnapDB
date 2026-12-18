@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/snapdb-cow",
+    "crates/snapdb-engine",
 ]
 
 [workspace.package]
