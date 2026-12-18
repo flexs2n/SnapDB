@@ -8,18 +8,31 @@ use snapdb_engine::{
     EngineError, SchemaIr, SnapshotReceipt, TableIr, validate_local_dsn,
 };
 use url::Url;
+use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MysqlEngine {
-    base_dsn: String,
+    base_dsn: Zeroizing<String>,
     host: String,
     port: u16,
     user: Option<String>,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for MysqlEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlEngine")
+            .field("base_dsn", &"<redacted>")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl MysqlEngine {
-    pub fn new(base_dsn: String) -> Result<Self, EngineError> {
+    pub fn new(base_dsn: Zeroizing<String>) -> Result<Self, EngineError> {
         validate_local_dsn(&base_dsn)?;
         let parsed = Url::parse(&base_dsn)
             .map_err(|e| EngineError::InvalidConfig(format!("invalid mysql url: {e}")))?;
@@ -30,7 +43,7 @@ impl MysqlEngine {
         } else {
             Some(parsed.username().to_string())
         };
-        let password = parsed.password().map(ToString::to_string);
+        let password = parsed.password().map(|p| Zeroizing::new(p.to_string()));
 
         Ok(Self {
             base_dsn,
@@ -56,7 +69,7 @@ impl MysqlEngine {
             cmd.args(["-u", u]);
         }
         if let Some(p) = &self.password {
-            cmd.env("MYSQL_PWD", p);
+            cmd.env("MYSQL_PWD", p.as_str());
         }
         if let Some(database) = db {
             cmd.arg(database);
@@ -97,7 +110,7 @@ impl MysqlEngine {
             dump.args(["-u", u]);
         }
         if let Some(p) = &self.password {
-            dump.env("MYSQL_PWD", p);
+            dump.env("MYSQL_PWD", p.as_str());
         }
         let dump_out = dump
             .output()
@@ -459,9 +472,16 @@ mod tests {
 
     #[test]
     fn rejects_remote_mysql_dsn_and_accepts_loopback() {
-        assert!(MysqlEngine::new("mysql://root:pass@127.0.0.1:3306/app".to_string()).is_ok());
-        let err = MysqlEngine::new("mysql://root:pass@prod.mysql.internal:3306/app".to_string())
-            .expect_err("must reject remote mysql");
+        assert!(
+            MysqlEngine::new(Zeroizing::new(
+                "mysql://root:pass@127.0.0.1:3306/app".to_string()
+            ))
+            .is_ok()
+        );
+        let err = MysqlEngine::new(Zeroizing::new(
+            "mysql://root:pass@prod.mysql.internal:3306/app".to_string(),
+        ))
+        .expect_err("must reject remote mysql");
         assert!(matches!(err, EngineError::RemoteHostRefused(_)));
     }
 

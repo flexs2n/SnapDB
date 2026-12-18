@@ -10,20 +10,32 @@ use snapdb_engine::{
 };
 use tokio_postgres::{Client, NoTls};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::introspect::quote_ident;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresEngine {
-    base_dsn: String,
+    base_dsn: Zeroizing<String>,
     probe_dir: PathBuf,
     file_copy_override: Option<String>,
     docker_detected: bool,
 }
 
+impl std::fmt::Debug for PostgresEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresEngine")
+            .field("base_dsn", &"<redacted>")
+            .field("probe_dir", &self.probe_dir)
+            .field("file_copy_override", &self.file_copy_override)
+            .field("docker_detected", &self.docker_detected)
+            .finish()
+    }
+}
+
 impl PostgresEngine {
     pub fn new(
-        base_dsn: String,
+        base_dsn: Zeroizing<String>,
         probe_dir: PathBuf,
         file_copy_override: Option<String>,
         docker_detected: bool,
@@ -37,8 +49,11 @@ impl PostgresEngine {
         })
     }
 
-    pub fn dsn_for_database(&self, db_name: &str) -> Result<String, EngineError> {
-        rewrite_dsn_database(&self.base_dsn, db_name)
+    pub fn dsn_for_database(&self, db_name: &str) -> Result<Zeroizing<String>, EngineError> {
+        Ok(Zeroizing::new(rewrite_dsn_database(
+            &self.base_dsn,
+            db_name,
+        )?))
     }
 
     async fn connect_database(&self, db_name: &str) -> Result<Client, EngineError> {
@@ -424,7 +439,7 @@ mod tests {
     #[test]
     fn rejects_remote_postgres_dsn_on_construction() {
         let err = PostgresEngine::new(
-            "postgres://u:p@db.prod.example.com:5432/app".to_string(),
+            Zeroizing::new("postgres://u:p@db.prod.example.com:5432/app".to_string()),
             PathBuf::from("."),
             None,
             false,

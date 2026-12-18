@@ -1565,23 +1565,27 @@ fn build_engine(
         "sqlite" => Ok(Box::new(SqliteEngine::new())),
         "duckdb" => Ok(Box::new(DuckDbEngine::new())),
         "mysql" => {
-            let dsn = runtime_pg_dsn
-                .ok_or_else(|| {
-                    CoreError::Usage(
-                        "mysql DATABASE_URL not found in environment or .env".to_string(),
-                    )
-                })?
-                .to_string();
+            let dsn = zeroize::Zeroizing::new(
+                runtime_pg_dsn
+                    .ok_or_else(|| {
+                        CoreError::Usage(
+                            "mysql DATABASE_URL not found in environment or .env".to_string(),
+                        )
+                    })?
+                    .to_string(),
+            );
             Ok(Box::new(MysqlEngine::new(dsn)?))
         }
         "postgres" => {
-            let dsn = runtime_pg_dsn
-                .ok_or_else(|| {
-                    CoreError::Usage(
-                        "postgres DATABASE_URL not found in environment or .env".to_string(),
-                    )
-                })?
-                .to_string();
+            let dsn = zeroize::Zeroizing::new(
+                runtime_pg_dsn
+                    .ok_or_else(|| {
+                        CoreError::Usage(
+                            "postgres DATABASE_URL not found in environment or .env".to_string(),
+                        )
+                    })?
+                    .to_string(),
+            );
             let engine = PostgresEngine::new(
                 dsn,
                 git.snapdb_dir.clone(),
@@ -1706,7 +1710,10 @@ fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
 }
 
 fn infer_engine_from_source(source: &str) -> String {
-    if source.starts_with("postgres://") || source.starts_with("postgresql://") {
+    if source.starts_with("postgres://")
+        || source.starts_with("postgresql://")
+        || is_libpq_kv_string(source)
+    {
         "postgres".to_string()
     } else if source.starts_with("mysql://") || source.starts_with("mariadb://") {
         "mysql".to_string()
@@ -1715,6 +1722,20 @@ fn infer_engine_from_source(source: &str) -> String {
     } else {
         "sqlite".to_string()
     }
+}
+
+fn is_libpq_kv_string(source: &str) -> bool {
+    if source.contains("://") || !source.contains('=') {
+        return false;
+    }
+    source.split_whitespace().any(|tok| {
+        tok.split_once('=').is_some_and(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "host" | "hostaddr" | "dbname" | "pguser"
+            )
+        })
+    })
 }
 
 fn default_env_var(engine: &str) -> String {

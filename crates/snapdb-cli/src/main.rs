@@ -707,10 +707,21 @@ async fn dispatch(
         }
         Commands::Import { file, branch } => {
             let snapdb = SnapDb::open(cwd)?;
+            if snapdb.config.engine != "sqlite" {
+                return Err(CoreError::Usage(
+                    "snapdb import currently supports sqlite repositories".to_string(),
+                ));
+            }
             let scratch = tempfile::tempdir()?;
             let staged = scratch.path().join("imported.sqlite");
             let manifest = snapdb_anonymize::import_sqlite_bundle(&file, &staged)
                 .map_err(|e| CoreError::Usage(e.to_string()))?;
+            if manifest.engine != snapdb.config.engine {
+                return Err(CoreError::Usage(format!(
+                    "bundle engine '{}' does not match repository engine '{}'",
+                    manifest.engine, snapdb.config.engine
+                )));
+            }
             let imported_branch = snapdb
                 .import_snapshot_into_branch(&staged, &branch, None)
                 .await?;
@@ -758,7 +769,12 @@ async fn dispatch(
                 rx,
             )
             .await
-            .map_err(|e| CoreError::Usage(e.to_string()))?;
+            .map_err(|e| match e {
+                snapdb_proxy::ProxyError::NonLoopbackRefused(addr) => {
+                    CoreError::RemoteHostRefused(addr.to_string())
+                }
+                other => CoreError::Usage(other.to_string()),
+            })?;
             Ok(EXIT_OK)
         }
         Commands::Ci { action } => match action {

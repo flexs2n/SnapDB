@@ -11,3 +11,4 @@ snapdb-cow = { path = "../snapdb-cow" }
 snapdb-engine = { path = "../snapdb-engine" }
 tokio.workspace = true
 url.workspace = true
+zeroize.workspace = true

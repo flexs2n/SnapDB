@@ -131,4 +131,45 @@ fn refuses_rewind_on_locked_sqlite_and_non_tty_ui() {
         .output()
         .expect("ok rewind");
     assert!(ok_rewind.status.success());
+
+    let proxy_remote = Command::new(snapdb_bin())
+        .args(["proxy", "--upstream", "10.0.0.1:5432", "--json"])
+        .current_dir(&repo)
+        .output()
+        .expect("proxy remote");
+    assert_eq!(proxy_remote.status.code(), Some(4));
+    let proxy_json: Value = serde_json::from_slice(&proxy_remote.stdout).expect("json");
+    assert_eq!(
+        proxy_json["error"]["code"],
+        Value::String("REMOTE_HOST_REFUSED".to_string())
+    );
+}
+
+#[test]
+fn refuses_localhost_guardrail_bypasses_with_exit_code_4() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    setup_repo(&repo);
+
+    let bypass_dsns = [
+        "postgres://127.0.0.1:5432/app?host=prod.rds.amazonaws.com",
+        "postgres:///app?host=/tmp,prod.rds.amazonaws.com",
+        "host=prod.db dbname=app",
+    ];
+
+    for dsn in bypass_dsns {
+        let out = Command::new(snapdb_bin())
+            .args(["init", "--no-hook", "--source", dsn, "--json"])
+            .current_dir(&repo)
+            .output()
+            .expect("init bypass");
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "expected exit 4 for {dsn}, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

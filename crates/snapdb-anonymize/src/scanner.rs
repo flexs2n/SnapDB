@@ -71,6 +71,8 @@ fn scan_column(
         .query([])
         .map_err(|e| AnonymizeError::Database(e.to_string()))?;
 
+    let synthetic_email =
+        Regex::new(r"(?i)^user_[0-9a-f]{10}@example\.invalid$").expect("synthetic email regex");
     let mut counts = vec![0usize; patterns.len()];
     while let Some(row) = rows
         .next()
@@ -79,11 +81,15 @@ fn scan_column(
         let text: String = row
             .get(0)
             .map_err(|e| AnonymizeError::Database(e.to_string()))?;
-        if text.ends_with("@example.invalid") {
-            continue;
-        }
-        for (idx, (_, regex)) in patterns.iter().enumerate() {
-            if regex.is_match(&text) {
+        for (idx, (kind, regex)) in patterns.iter().enumerate() {
+            if *kind == "email" {
+                if regex
+                    .find_iter(&text)
+                    .any(|m| !synthetic_email.is_match(m.as_str()))
+                {
+                    counts[idx] += 1;
+                }
+            } else if regex.is_match(&text) {
                 counts[idx] += 1;
             }
         }

@@ -12,3 +12,4 @@ snapdb-engine = { path = "../snapdb-engine" }
 tokio.workspace = true
 tokio-postgres.workspace = true
 url.workspace = true
+zeroize.workspace = true

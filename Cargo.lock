@@ -1463,6 +1463,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "ulid",
  "zstd",
 ]
 
@@ -1566,6 +1567,7 @@ dependencies = [
  "snapdb-engine",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1578,6 +1580,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "url",
+ "zeroize",
 ]
 
 [[package]]

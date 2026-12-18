@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use thiserror::Error;
@@ -24,8 +25,10 @@ pub enum AnonymizeError {
     PolicyRequired,
     #[error("invalid anonymization policy: {0}")]
     Policy(String),
-    #[error("unredacted PII detected in {0} column(s); update policy or pass --allow-pii-warnings")]
-    UnredactedPii(usize),
+    #[error(
+        "unredacted PII detected in {count} column(s) [{details}]; update policy or pass --allow-pii-warnings"
+    )]
+    UnredactedPii { count: usize, details: String },
     #[error("checksum mismatch on .snap import (expected {expected}, got {actual})")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("archive error: {0}")]
@@ -66,7 +69,15 @@ pub fn export_sqlite_bundle(
         apply_policy(&conn, &policy)?;
         pii_findings = scan_sqlite_for_pii(&conn)?;
         if !pii_findings.is_empty() && !allow_pii_warnings {
-            return Err(AnonymizeError::UnredactedPii(pii_findings.len()));
+            let details = pii_findings
+                .iter()
+                .map(|f| format!("{}.{} ({}: {})", f.table, f.column, f.kind, f.match_count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AnonymizeError::UnredactedPii {
+                count: pii_findings.len(),
+                details,
+            });
         }
         conn.execute_batch("VACUUM;")
             .map_err(|e| AnonymizeError::Database(e.to_string()))?;
@@ -124,7 +135,8 @@ fn copy_sqlite_online(src: &Path, dst: &Path) -> Result<(), AnonymizeError> {
 }
 
 fn apply_policy(conn: &Connection, policy: &AnonymizePolicy) -> Result<(), AnonymizeError> {
-    let salt = policy.salt.as_deref().unwrap_or("snapdb-default-salt");
+    let generated_salt = generate_random_salt();
+    let salt = policy.salt.as_deref().unwrap_or(&generated_salt);
 
     for (table, table_policy) in &policy.tables {
         if table_policy.drop {
@@ -166,6 +178,24 @@ fn apply_column_rule(
         return Ok(());
     }
 
+    let has_rowid = conn
+        .prepare(&format!("SELECT rowid FROM {q_table} LIMIT 0"))
+        .is_ok();
+
+    if has_rowid {
+        apply_column_rule_by_rowid(conn, &q_table, &q_col, rule, salt)
+    } else {
+        apply_column_rule_by_pk(conn, table, &q_table, &q_col, rule, salt)
+    }
+}
+
+fn apply_column_rule_by_rowid(
+    conn: &Connection,
+    q_table: &str,
+    q_col: &str,
+    rule: ColumnRule,
+    salt: &str,
+) -> Result<(), AnonymizeError> {
     let select_sql = format!("SELECT rowid, CAST({q_col} AS TEXT) FROM {q_table}");
     let mut stmt = conn
         .prepare(&select_sql)
@@ -173,7 +203,7 @@ fn apply_column_rule(
     let rows: Vec<(i64, Option<String>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| AnonymizeError::Database(e.to_string()))?
-        .collect::<Result<_, _>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| AnonymizeError::Database(e.to_string()))?;
     drop(stmt);
 
@@ -182,19 +212,109 @@ fn apply_column_rule(
         let Some(raw) = val else {
             continue;
         };
-        let transformed = match rule {
-            ColumnRule::HashBlake3Salted => hash_salted(salt, &raw),
-            ColumnRule::FakerEmail => {
-                let short = &hash_salted(salt, &raw)[..10];
-                format!("user_{short}@example.invalid")
-            }
-            ColumnRule::Nullify | ColumnRule::Redact => unreachable!(),
-        };
+        let transformed = transform_value(rule, salt, &raw);
         conn.execute(&update_sql, params![transformed, rowid])
             .map_err(|e| AnonymizeError::Database(e.to_string()))?;
     }
 
     Ok(())
+}
+
+fn apply_column_rule_by_pk(
+    conn: &Connection,
+    table: &str,
+    q_table: &str,
+    q_col: &str,
+    rule: ColumnRule,
+    salt: &str,
+) -> Result<(), AnonymizeError> {
+    let pk_cols = list_primary_key_columns(conn, table)?;
+    if pk_cols.is_empty() {
+        return Err(AnonymizeError::Database(format!(
+            "table '{table}' has neither rowid nor primary key"
+        )));
+    }
+
+    let pk_select = pk_cols
+        .iter()
+        .map(|c| scanner::quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select_sql = format!("SELECT {pk_select}, CAST({q_col} AS TEXT) FROM {q_table}");
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+    let pk_len = pk_cols.len();
+    let rows: Vec<(Vec<SqlValue>, Option<String>)> = stmt
+        .query_map([], |r| {
+            let mut pk_vals = Vec::with_capacity(pk_len);
+            for i in 0..pk_len {
+                pk_vals.push(r.get::<_, SqlValue>(i)?);
+            }
+            let raw: Option<String> = r.get(pk_len)?;
+            Ok((pk_vals, raw))
+        })
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+    drop(stmt);
+
+    let where_clause = pk_cols
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| format!("{} = ?{}", scanner::quote_ident(c), idx + 2))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let update_sql = format!("UPDATE {q_table} SET {q_col} = ?1 WHERE {where_clause}");
+
+    for (pk_vals, val) in rows {
+        let Some(raw) = val else {
+            continue;
+        };
+        let transformed = transform_value(rule, salt, &raw);
+        let mut bound = Vec::with_capacity(pk_len + 1);
+        bound.push(SqlValue::Text(transformed));
+        bound.extend(pk_vals);
+        conn.execute(&update_sql, params_from_iter(bound))
+            .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+fn list_primary_key_columns(conn: &Connection, table: &str) -> Result<Vec<String>, AnonymizeError> {
+    let sql = format!("PRAGMA table_info({})", scanner::quote_ident(table));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+    let mut pk_entries: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?
+        .into_iter()
+        .filter(|(pk_pos, _)| *pk_pos > 0)
+        .collect();
+    pk_entries.sort_by_key(|(pk_pos, _)| *pk_pos);
+    Ok(pk_entries.into_iter().map(|(_, name)| name).collect())
+}
+
+fn transform_value(rule: ColumnRule, salt: &str, raw: &str) -> String {
+    match rule {
+        ColumnRule::HashBlake3Salted => hash_salted(salt, raw),
+        ColumnRule::FakerEmail => {
+            let short = &hash_salted(salt, raw)[..10];
+            format!("user_{short}@example.invalid")
+        }
+        ColumnRule::Nullify | ColumnRule::Redact => unreachable!(),
+    }
+}
+
+fn generate_random_salt() -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&ulid::Ulid::new().to_bytes());
+    hasher.update(&ulid::Ulid::new().to_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 fn hash_salted(salt: &str, value: &str) -> String {
@@ -210,4 +330,80 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymizes_without_rowid_table_and_uses_random_salt() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("src.sqlite");
+        {
+            let conn = Connection::open(&db).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT) WITHOUT ROWID;
+                 INSERT INTO accounts VALUES ('acc_1', 'alice@real.example');",
+            )
+            .expect("seed");
+        }
+        let policy = dir.path().join("policy.yaml");
+        fs::write(
+            &policy,
+            "tables:\n  accounts:\n    columns:\n      email: faker_email\n",
+        )
+        .expect("policy");
+
+        let out1 = dir.path().join("b1.snap");
+        let out2 = dir.path().join("b2.snap");
+        let r1 = export_sqlite_bundle(&db, &out1, Some(&policy), false, false).expect("export 1");
+        let r2 = export_sqlite_bundle(&db, &out2, Some(&policy), false, false).expect("export 2");
+        assert!(r1.manifest.anonymized);
+        assert!(r2.manifest.anonymized);
+
+        let imp1 = dir.path().join("imp1.sqlite");
+        let imp2 = dir.path().join("imp2.sqlite");
+        import_sqlite_bundle(&out1, &imp1).expect("import 1");
+        import_sqlite_bundle(&out2, &imp2).expect("import 2");
+
+        let e1: String = Connection::open(&imp1)
+            .expect("open 1")
+            .query_row("SELECT email FROM accounts WHERE id = 'acc_1'", [], |r| {
+                r.get(0)
+            })
+            .expect("email 1");
+        let e2: String = Connection::open(&imp2)
+            .expect("open 2")
+            .query_row("SELECT email FROM accounts WHERE id = 'acc_1'", [], |r| {
+                r.get(0)
+            })
+            .expect("email 2");
+        assert!(e1.ends_with("@example.invalid"));
+        assert!(e2.ends_with("@example.invalid"));
+        assert_ne!(e1, e2);
+    }
+
+    #[test]
+    fn detects_ssn_even_when_cell_ends_with_example_invalid() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("src.sqlite");
+        {
+            let conn = Connection::open(&db).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO notes VALUES (1, 'SSN 123-45-6789 user@example.invalid');",
+            )
+            .expect("seed");
+        }
+        let policy = dir.path().join("policy.yaml");
+        fs::write(&policy, "tables: {}\n").expect("policy");
+
+        let out = dir.path().join("leak.snap");
+        let err = export_sqlite_bundle(&db, &out, Some(&policy), false, false)
+            .expect_err("must detect SSN and non-synthetic email");
+        let msg = err.to_string();
+        assert!(msg.contains("notes.body"), "missing column detail: {msg}");
+        assert!(msg.contains("ssn"), "missing ssn detail: {msg}");
+    }
 }
