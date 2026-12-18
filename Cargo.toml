@@ -4,6 +4,7 @@ members = [
     "crates/snapdb-cow",
     "crates/snapdb-engine",
     "crates/snapdb-engine-sqlite",
+    "crates/snapdb-engine-postgres",
 ]
 
 [workspace.package]

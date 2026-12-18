@@ -1,0 +1,14 @@
+[package]
+name = "snapdb-engine-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+snapdb-cow = { path = "../snapdb-cow" }
+snapdb-engine = { path = "../snapdb-engine" }
+tokio.workspace = true
+tokio-postgres.workspace = true
+url.workspace = true
