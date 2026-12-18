@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/snapdb-cow",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+libc = "0.2"
+miette = { version = "7.5", features = ["fancy"] }
+proptest = "1.6"
+rusqlite = { version = "0.35", features = ["bundled", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "process", "time"] }
+tokio-postgres = "0.7"
+toml = "0.8"
+ulid = "1.2"
+url = "2.5"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
