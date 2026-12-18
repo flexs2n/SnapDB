@@ -126,4 +126,51 @@ fn export_anonymizes_and_import_verifies_checksum() {
         )
         .expect("check secrets");
     assert_eq!(secrets_exists, 0);
+
+    let mut tampered = std::fs::read(&bundle_path).expect("read bundle");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    let tampered_path = dir.path().join("tampered.snap");
+    std::fs::write(&tampered_path, tampered).expect("write tampered");
+
+    let bad_import = Command::new(snapdb_bin())
+        .args([
+            "import",
+            &tampered_path.to_string_lossy(),
+            "--branch",
+            "should-fail",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("tampered import");
+    assert!(!bad_import.status.success());
+
+    let switch_main = Command::new(snapdb_bin())
+        .args(["switch", "main", "--json"])
+        .current_dir(&repo)
+        .output()
+        .expect("switch main");
+    assert!(switch_main.status.success());
+
+    let incomplete_policy = repo.join("incomplete.yaml");
+    std::fs::write(
+        &incomplete_policy,
+        "salt: s\ntables:\n  secrets:\n    drop: true\n",
+    )
+    .expect("write incomplete policy");
+
+    let leaked_export = Command::new(snapdb_bin())
+        .args([
+            "export",
+            "--output",
+            &dir.path().join("leak.snap").to_string_lossy(),
+            "--policy",
+            &incomplete_policy.to_string_lossy(),
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("leaked export");
+    assert!(!leaked_export.status.success());
 }
