@@ -9,27 +9,37 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use snapdb_core::{BranchSummary, CoreError, LogEntry, SnapDb, StatusReport};
+use snapdb_diff::{format_terminal, DiffOptions, GuardrailPolicy};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePane {
     Branches,
     Snapshots,
+    Diff,
 }
 
 struct AppState {
     status: StatusReport,
     branches: Vec<BranchSummary>,
     snapshots: Vec<LogEntry>,
+    diff_text: String,
     active_pane: ActivePane,
     branch_state: ListState,
     snapshot_state: ListState,
+    confirm_rewind: Option<String>,
+    banner: Option<String>,
 }
 
 impl AppState {
-    fn new(status: StatusReport, branches: Vec<BranchSummary>, snapshots: Vec<LogEntry>) -> Self {
+    fn new(
+        status: StatusReport,
+        branches: Vec<BranchSummary>,
+        snapshots: Vec<LogEntry>,
+        diff_text: String,
+    ) -> Self {
         let mut branch_state = ListState::default();
         if !branches.is_empty() {
             branch_state.select(Some(0));
@@ -42,9 +52,12 @@ impl AppState {
             status,
             branches,
             snapshots,
+            diff_text,
             active_pane: ActivePane::Branches,
             branch_state,
             snapshot_state,
+            confirm_rewind: None,
+            banner: None,
         }
     }
 
@@ -52,6 +65,7 @@ impl AppState {
         match self.active_pane {
             ActivePane::Branches => step_list(&mut self.branch_state, self.branches.len(), 1),
             ActivePane::Snapshots => step_list(&mut self.snapshot_state, self.snapshots.len(), 1),
+            ActivePane::Diff => {}
         }
     }
 
@@ -59,14 +73,28 @@ impl AppState {
         match self.active_pane {
             ActivePane::Branches => step_list(&mut self.branch_state, self.branches.len(), -1),
             ActivePane::Snapshots => step_list(&mut self.snapshot_state, self.snapshots.len(), -1),
+            ActivePane::Diff => {}
         }
     }
 
     fn toggle_pane(&mut self) {
         self.active_pane = match self.active_pane {
             ActivePane::Branches => ActivePane::Snapshots,
-            ActivePane::Snapshots => ActivePane::Branches,
+            ActivePane::Snapshots => ActivePane::Diff,
+            ActivePane::Diff => ActivePane::Branches,
         };
+    }
+
+    fn selected_branch(&self) -> Option<&BranchSummary> {
+        self.branch_state
+            .selected()
+            .and_then(|i| self.branches.get(i))
+    }
+
+    fn selected_snapshot(&self) -> Option<&LogEntry> {
+        self.snapshot_state
+            .selected()
+            .and_then(|i| self.snapshots.get(i))
     }
 }
 
@@ -85,10 +113,7 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
         ));
     }
 
-    let status = snapdb.status(false).await?;
-    let branches = snapdb.list()?;
-    let snapshots = snapdb.log(50)?;
-    let mut app = AppState::new(status, branches, snapshots);
+    let mut app = load_state(snapdb).await?;
 
     install_panic_hook();
     enable_raw_mode()?;
@@ -104,11 +129,51 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
 
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
+                if let Some(target_snap) = app.confirm_rewind.clone() {
+                    app.confirm_rewind = None;
+                    if key.code == KeyCode::Char('y') {
+                        match snapdb.rewind(Some(&target_snap), false).await {
+                            Ok(op_id) => {
+                                app = load_state(snapdb).await?;
+                                app.banner = Some(format!("Rewound to {target_snap} ({op_id})"));
+                            }
+                            Err(err) => {
+                                app.banner = Some(format!("Rewind failed: {err}"));
+                            }
+                        }
+                    } else {
+                        app.banner = Some("Rewind cancelled".to_string());
+                    }
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Down | KeyCode::Char('j') => app.move_down(),
                     KeyCode::Up | KeyCode::Char('k') => app.move_up(),
                     KeyCode::Tab => app.toggle_pane(),
+                    KeyCode::Enter if app.active_pane == ActivePane::Branches => {
+                        if let Some(br) = app.selected_branch().cloned() {
+                            match snapdb.switch(&br.name) {
+                                Ok(_) => {
+                                    app = load_state(snapdb).await?;
+                                    app.banner = Some(format!("Switched to branch '{}'", br.name));
+                                }
+                                Err(err) => {
+                                    app.banner = Some(format!("Switch failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('r') if app.active_pane == ActivePane::Snapshots => {
+                        if let Some(snap) = app.selected_snapshot() {
+                            let target = snap
+                                .label
+                                .clone()
+                                .unwrap_or_else(|| snap.snapshot_id.clone());
+                            app.confirm_rewind = Some(target);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -118,24 +183,40 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
     Ok(())
 }
 
+async fn load_state(snapdb: &SnapDb) -> Result<AppState, CoreError> {
+    let status = snapdb.status(false).await?;
+    let branches = snapdb.list()?;
+    let snapshots = snapdb.log(50)?;
+    let diff_text = match snapdb
+        .diff(None, None, &DiffOptions::default(), &GuardrailPolicy::default())
+        .await
+    {
+        Ok(report) => format_terminal(&report),
+        Err(err) => format!("Diff unavailable: {err}"),
+    };
+    Ok(AppState::new(status, branches, snapshots, diff_text))
+}
+
 fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Percentage(55),
+            Constraint::Min(6),
             Constraint::Length(2),
         ])
         .split(frame.area());
 
+    let total_branch_bytes: u64 = app.branches.iter().map(|b| b.size_bytes).sum();
     let header_text = format!(
-        " SnapDB | worktree: {} | git: {} | db: {} | engine: {} | cow: {} | stale: {} ",
+        " SnapDB | worktree: {} | git: {} | db: {} | engine: {} | cow: {} | disk: {} ",
         app.status.worktree_id,
         app.status.git_branch.as_deref().unwrap_or("detached"),
         app.status.db_branch,
         app.status.engine,
         app.status.cow_method,
-        app.status.base_stale
+        format_bytes(total_branch_bytes)
     );
     let header = Paragraph::new(header_text).block(
         Block::default()
@@ -159,8 +240,11 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
                 " "
             };
             ListItem::new(format!(
-                "{marker} {} [{}] ({})",
-                b.name, b.engine, b.cow_method
+                "{marker} {} [{}] ({}) {}",
+                b.name,
+                b.engine,
+                b.cow_method,
+                format_bytes(b.size_bytes)
             ))
         })
         .collect();
@@ -170,7 +254,7 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(branch_border)
-                .title("Branches"),
+                .title("Branches (Enter: switch)"),
         )
         .highlight_style(
             Style::default()
@@ -189,7 +273,7 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
                 s.label.as_deref().unwrap_or(&s.snapshot_id),
                 s.kind,
                 s.summary.as_deref().unwrap_or("-"),
-                s.size_bytes
+                format_bytes(s.size_bytes)
             ))
         })
         .collect();
@@ -199,7 +283,7 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(snap_border)
-                .title("Snapshots"),
+                .title("Snapshots (r: rewind)"),
         )
         .highlight_style(
             Style::default()
@@ -209,8 +293,39 @@ fn render(frame: &mut Frame<'_>, app: &mut AppState) {
         );
     frame.render_stateful_widget(snap_list, panes[1], &mut app.snapshot_state);
 
-    let footer = Paragraph::new(" Tab: switch pane | j/k or arrows: navigate | q/Esc: quit ");
-    frame.render_widget(footer, vertical[2]);
+    let diff_border = pane_border_style(app.active_pane == ActivePane::Diff);
+    let diff_widget = Paragraph::new(app.diff_text.as_str())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(diff_border)
+                .title("Active Branch Diff"),
+        );
+    frame.render_widget(diff_widget, vertical[2]);
+
+    let footer_text = if let Some(target) = &app.confirm_rewind {
+        format!(" CONFIRM REWIND to '{target}'? Press 'y' to proceed, any other key to cancel ")
+    } else if let Some(msg) = &app.banner {
+        format!(" {msg} | Tab: pane | j/k: move | Enter: switch | r: rewind | q: quit ")
+    } else {
+        " Tab: switch pane | j/k: move | Enter: switch branch | r: rewind snapshot | q: quit "
+            .to_string()
+    };
+    let footer = Paragraph::new(footer_text);
+    frame.render_widget(footer, vertical[3]);
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn pane_border_style(active: bool) -> Style {
@@ -257,5 +372,12 @@ mod tests {
         assert_eq!(state.selected(), Some(2));
         step_list(&mut state, 3, 1);
         assert_eq!(state.selected(), Some(0));
+    }
+
+    #[test]
+    fn formats_disk_sizes_readably() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
     }
 }

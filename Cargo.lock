@@ -1622,6 +1622,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "snapdb-core",
+ "snapdb-diff",
 ]
 
 [[package]]
