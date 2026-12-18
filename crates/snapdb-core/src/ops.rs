@@ -10,6 +10,7 @@ use snapdb_diff::{
     GuardrailPolicy, RowChange, RowDiffOptions, TableRowDiff,
 };
 use snapdb_engine::{validate_local_dsn, ConnectionBlocker, DatabaseEngine, SchemaIr};
+use snapdb_engine_duckdb::DuckDbEngine;
 use snapdb_engine_postgres::{
     detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database, PostgresEngine,
 };
@@ -1279,6 +1280,7 @@ fn build_engine(
 ) -> Result<Box<dyn DatabaseEngine>, CoreError> {
     match config.engine.as_str() {
         "sqlite" => Ok(Box::new(SqliteEngine::new())),
+        "duckdb" => Ok(Box::new(DuckDbEngine::new())),
         "postgres" => {
             let dsn = runtime_pg_dsn
                 .ok_or_else(|| {
@@ -1304,10 +1306,15 @@ fn build_snapshot_storage_ref(git: &GitContext, engine: &str, snap_id: &str) -> 
         let repo_id = compute_repo_short_id(&git.common_dir);
         format!("snapdb_{repo_id}_{snap_id}")
     } else {
+        let filename = if engine == "duckdb" {
+            "db.duckdb"
+        } else {
+            "db.sqlite"
+        };
         git.snapdb_dir
             .join("snapshots")
             .join(snap_id)
-            .join("db.sqlite")
+            .join(filename)
             .to_string_lossy()
             .into_owned()
     }
@@ -1318,10 +1325,15 @@ fn build_branch_storage_ref(git: &GitContext, engine: &str, branch_id: &str) -> 
         let repo_id = compute_repo_short_id(&git.common_dir);
         format!("snapdb_{repo_id}_{branch_id}")
     } else {
+        let filename = if engine == "duckdb" {
+            "db.duckdb"
+        } else {
+            "db.sqlite"
+        };
         git.snapdb_dir
             .join("branches")
             .join(branch_id)
-            .join("db.sqlite")
+            .join(filename)
             .to_string_lossy()
             .into_owned()
     }
@@ -1399,6 +1411,8 @@ fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
 fn infer_engine_from_source(source: &str) -> String {
     if source.starts_with("postgres://") || source.starts_with("postgresql://") {
         "postgres".to_string()
+    } else if source.ends_with(".duckdb") || source.ends_with(".ddb") {
+        "duckdb".to_string()
     } else {
         "sqlite".to_string()
     }
@@ -1413,7 +1427,7 @@ fn default_env_var(engine: &str) -> String {
 }
 
 fn resolve_sqlite_path_if_needed(engine: &str, root: &Path, src: &str) -> String {
-    if engine != "sqlite" {
+    if engine != "sqlite" && engine != "duckdb" {
         return src.to_string();
     }
     let stripped = src

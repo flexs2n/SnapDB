@@ -13,6 +13,7 @@ serde_json.workspace = true
 snapdb-cow = { path = "../snapdb-cow" }
 snapdb-diff = { path = "../snapdb-diff" }
 snapdb-engine = { path = "../snapdb-engine" }
+snapdb-engine-duckdb = { path = "../snapdb-engine-duckdb" }
 snapdb-engine-postgres = { path = "../snapdb-engine-postgres" }
 snapdb-engine-sqlite = { path = "../snapdb-engine-sqlite" }
 thiserror.workspace = true

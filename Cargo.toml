@@ -5,6 +5,7 @@ members = [
     "crates/snapdb-engine",
     "crates/snapdb-engine-sqlite",
     "crates/snapdb-engine-postgres",
+    "crates/snapdb-engine-duckdb",
     "crates/snapdb-diff",
     "crates/snapdb-core",
     "crates/snapdb-mcp",

@@ -147,10 +147,15 @@ fn build_recovery_ref(snapdb_dir: &Path, engine_name: &str, op_id: &str) -> Stri
     if engine_name == "postgres" {
         format!("snapdb_rec_{}", op_id.replace('-', "_"))
     } else {
+        let filename = if engine_name == "duckdb" {
+            "db.duckdb"
+        } else {
+            "db.sqlite"
+        };
         snapdb_dir
             .join("recovery")
             .join(format!("pre_rewind_{op_id}"))
-            .join("db.sqlite")
+            .join(filename)
             .to_string_lossy()
             .into_owned()
     }
