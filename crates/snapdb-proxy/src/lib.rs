@@ -1,3 +1,5 @@
+pub mod pg_wire;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5,7 +7,7 @@ use std::time::Duration;
 
 use snapdb_core::ActivePointer;
 use thiserror::Error;
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock};
 
@@ -22,6 +24,7 @@ pub enum ProxyError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTarget {
     pub db_branch: String,
+    pub engine: String,
     pub storage_ref: String,
     pub upstream_addr: SocketAddr,
 }
@@ -106,7 +109,7 @@ pub async fn serve_listener(
                 tokio::spawn(async move {
                     let _ = proxy_connection(
                         client_stream,
-                        target.upstream_addr,
+                        &target,
                         &mut client_gen,
                         start_gen,
                     )
@@ -122,11 +125,21 @@ pub async fn serve_listener(
 
 async fn proxy_connection(
     mut client: TcpStream,
-    upstream_addr: SocketAddr,
+    target: &ActiveTarget,
     gen_rx: &mut watch::Receiver<u64>,
     start_gen: u64,
 ) -> Result<(), std::io::Error> {
-    let mut upstream = TcpStream::connect(upstream_addr).await?;
+    let initial_bytes = if target.engine == "postgres" {
+        pg_wire::rewrite_postgres_startup(&mut client, &target.storage_ref).await?
+    } else {
+        Vec::new()
+    };
+
+    let mut upstream = TcpStream::connect(target.upstream_addr).await?;
+    if !initial_bytes.is_empty() {
+        upstream.write_all(&initial_bytes).await?;
+    }
+
     tokio::select! {
         res = copy_bidirectional(&mut client, &mut upstream) => {
             res.map(|_| ())
@@ -157,6 +170,7 @@ fn read_target(path: &Path, upstream_addr: SocketAddr) -> Result<ActiveTarget, P
         })?;
     Ok(ActiveTarget {
         db_branch: ptr.db_branch,
+        engine: ptr.engine,
         storage_ref: ptr.storage_ref,
         upstream_addr,
     })
@@ -181,22 +195,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_forwards_loopback_and_drains_on_branch_switch() {
+    async fn proxy_rewrites_postgres_startup_database_and_drains_on_switch() {
         let dir = tempdir().expect("tempdir");
         let ptr_path = dir.path().join("active.json");
         write_pointer(&ptr_path, "main");
 
         let backend = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
         let backend_addr = backend.local_addr().expect("backend addr");
+        let (captured_tx, captured_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = backend.accept().await {
-                let mut buf = [0u8; 64];
-                loop {
-                    match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let _ = sock.write_all(&buf[..n]).await;
-                        }
+                let mut hdr = [0u8; 8];
+                sock.read_exact(&mut hdr).await.expect("read hdr");
+                let total = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let mut body = vec![0u8; total - 8];
+                sock.read_exact(&mut body).await.expect("read body");
+                let _ = captured_tx.send(body);
+                let _ = sock.write_all(b"OK").await;
+
+                let mut sink = [0u8; 64];
+                while let Ok(n) = sock.read(&mut sink).await {
+                    if n == 0 {
+                        break;
                     }
                 }
             }
@@ -217,10 +238,28 @@ mod tests {
         });
 
         let mut client = TcpStream::connect(proxy_addr).await.expect("connect proxy");
-        client.write_all(b"ping").await.expect("write");
-        let mut resp = [0u8; 4];
-        client.read_exact(&mut resp).await.expect("read");
-        assert_eq!(&resp, b"ping");
+        client
+            .write_all(&pg_wire::encode_ssl_request())
+            .await
+            .expect("send ssl req");
+        let mut ssl_reply = [0u8; 1];
+        client.read_exact(&mut ssl_reply).await.expect("ssl reply");
+        assert_eq!(&ssl_reply, b"N");
+
+        let startup = pg_wire::encode_startup_packet(&[
+            ("user".to_string(), "postgres".to_string()),
+            ("database".to_string(), "app_dev".to_string()),
+        ]);
+        client.write_all(&startup).await.expect("send startup");
+
+        let mut ok_reply = [0u8; 2];
+        client.read_exact(&mut ok_reply).await.expect("ok reply");
+        assert_eq!(&ok_reply, b"OK");
+
+        let received_body = captured_rx.await.expect("captured");
+        let pairs = pg_wire::parse_kv_pairs(&received_body);
+        assert!(pairs.contains(&("user".to_string(), "postgres".to_string())));
+        assert!(pairs.contains(&("database".to_string(), "snapdb_main".to_string())));
 
         write_pointer(&ptr_path, "feat-billing");
         tokio::time::sleep(Duration::from_millis(80)).await;
