@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod git;
 pub mod guard;
 pub mod ops;
@@ -14,6 +15,7 @@ pub use error::{
     CoreError, EXIT_CRASH_RECOVERY, EXIT_DIFF_ASSERT_FAILED, EXIT_LOCK_BLOCKED, EXIT_OK,
     EXIT_REMOTE_GUARD, EXIT_RUNTIME_ERR, EXIT_USAGE_ERR,
 };
+pub use events::EventSink;
 pub use guard::{CredentialGuard, ScopeGuard};
 pub use ops::{
     BranchSource, BranchSummary, DoctorCheck, DoctorReport, InitOptions, InitResult, LogEntry,

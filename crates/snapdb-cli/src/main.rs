@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use serde_json::json;
 use snapdb_core::{
-    BranchSource, CoreError, InitOptions, RunOptions, SnapDb, EXIT_OK,
+    BranchSource, CoreError, EventSink, InitOptions, RunOptions, SnapDb, EXIT_OK,
 };
 use snapdb_diff::{
     format_markdown, format_sql_patch, format_terminal, DiffOptions, GuardrailPolicy,
@@ -24,6 +24,9 @@ struct Cli {
 
     #[arg(long, global = true)]
     repo: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    events_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -177,7 +180,13 @@ async fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    match dispatch(cli.command, &cwd, cli.json).await {
+    let events = cli
+        .events_file
+        .clone()
+        .map(EventSink::to_file)
+        .unwrap_or_else(EventSink::none);
+
+    match dispatch(cli.command, &cwd, cli.json, &events).await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             let code = print_error(cmd_name, &err, cli.json);
@@ -186,7 +195,12 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32, CoreError> {
+async fn dispatch(
+    command: Commands,
+    cwd: &PathBuf,
+    as_json: bool,
+    events: &EventSink,
+) -> Result<i32, CoreError> {
     let snapdb_bin = current_exe_str();
 
     match command {
@@ -279,6 +293,11 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
         Commands::Switch { name } => {
             let snapdb = SnapDb::open(cwd)?;
             let branch = snapdb.switch(&name)?;
+            let _ = events.emit(
+                "worktree.bound",
+                &snapdb.git.worktree_id,
+                json!({ "db_branch": branch.name, "branch_id": branch.branch_id }),
+            );
             if as_json {
                 print_json_ok("switch", &branch);
             } else {
@@ -404,6 +423,11 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
         Commands::Snapshot { label } => {
             let snapdb = SnapDb::open(cwd)?;
             let snap = snapdb.snapshot(label, "manual").await?;
+            let _ = events.emit(
+                "snapshot.created",
+                &snapdb.git.worktree_id,
+                json!({ "snapshot_id": snap.snapshot_id, "label": snap.label }),
+            );
             if as_json {
                 print_json_ok("snapshot", &snap);
             } else {
@@ -419,6 +443,11 @@ async fn dispatch(command: Commands, cwd: &PathBuf, as_json: bool) -> Result<i32
         Commands::Rewind { label, force } => {
             let snapdb = SnapDb::open(cwd)?;
             let op_id = snapdb.rewind(label.as_deref(), force).await?;
+            let _ = events.emit(
+                "rewind.completed",
+                &snapdb.git.worktree_id,
+                json!({ "op_id": op_id }),
+            );
             if as_json {
                 print_json_ok("rewind", &json!({ "op_id": op_id, "status": "committed" }));
             } else {
