@@ -1,0 +1,1231 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
+use snapdb_diff::{
+    compact_one_line_summary, compute_diff, evaluate_guardrails, DiffOptions, DiffReport,
+    GuardrailPolicy,
+};
+use snapdb_engine::{validate_local_dsn, DatabaseEngine};
+use snapdb_engine_postgres::{
+    detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database, PostgresEngine,
+};
+use snapdb_engine_sqlite::SqliteEngine;
+use ulid::Ulid;
+
+use crate::catalog::{now_epoch_ms, BranchRecord, Catalog, SnapshotRecord};
+use crate::config::RepoConfig;
+use crate::git::{
+    compute_migration_hash, compute_repo_short_id, ensure_gitignore_entry,
+    install_post_checkout_hook, is_post_checkout_hook_installed, list_active_worktrees,
+    resolve_git_context, uninstall_post_checkout_hook, GitContext,
+};
+use crate::guard::CredentialGuard;
+use crate::pointers::{
+    scaffold_agent_instructions, write_active_pointer, write_worktree_env_files, ActivePointer,
+};
+use crate::rewind::{ensure_no_incomplete_ops, execute_rewind, recover_incomplete_ops};
+use crate::CoreError;
+
+#[derive(Debug, Clone)]
+pub struct InitOptions {
+    pub engine: Option<String>,
+    pub source_ref: Option<String>,
+    pub env_file: Option<String>,
+    pub scaffold_agent: bool,
+    pub install_hook: bool,
+    pub snapdb_bin: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BranchSource {
+    DefaultBase,
+    SnapshotOrBranch(String),
+    Worktree(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub command: String,
+    pub args: Vec<String>,
+    pub auto_rewind: bool,
+    pub ephemeral: bool,
+    pub guardrail: GuardrailPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitResult {
+    pub worktree_id: String,
+    pub engine: String,
+    pub db_branch: String,
+    pub cow_method: String,
+    pub docker_postgres: bool,
+    pub agent_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub worktree_id: String,
+    pub worktree_path: String,
+    pub git_branch: Option<String>,
+    pub db_branch: String,
+    pub branch_id: String,
+    pub engine: String,
+    pub storage_ref: String,
+    pub cow_method: String,
+    pub base_stale: bool,
+    pub healthy: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSummary {
+    pub branch_id: String,
+    pub name: String,
+    pub engine: String,
+    pub cow_method: String,
+    pub storage_ref: String,
+    pub active_worktrees: Vec<String>,
+    pub is_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub snapshot_id: String,
+    pub label: Option<String>,
+    pub kind: String,
+    pub git_commit_sha: Option<String>,
+    pub summary: Option<String>,
+    pub size_bytes: u64,
+    pub verified: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunResult {
+    pub command_exit_code: i32,
+    pub ephemeral: bool,
+    pub rewound: bool,
+    pub diff: Option<DiffReport>,
+    pub diff_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+    pub fixes_applied: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub removed_worktrees: Vec<String>,
+    pub removed_branches: Vec<String>,
+    pub removed_snapshots: Vec<String>,
+}
+
+pub struct SnapDb {
+    pub git: GitContext,
+    pub config: RepoConfig,
+    pub catalog: Catalog,
+    engine: Box<dyn DatabaseEngine>,
+    pg_dsn_guard: Option<CredentialGuard>,
+}
+
+impl SnapDb {
+    pub async fn init(cwd: &Path, opts: InitOptions) -> Result<InitResult, CoreError> {
+        let git = resolve_git_context(cwd)?;
+        fs::create_dir_all(&git.snapdb_dir)?;
+
+        let (engine_name, source_ref, env_var_name) =
+            resolve_init_source(&git.worktree_root, opts.engine, opts.source_ref)?;
+        validate_local_dsn(&source_ref)?;
+
+        let docker_postgres =
+            engine_name == "postgres" && detect_docker_compose_postgres(&git.worktree_root);
+        let migration_paths = detect_migration_paths(&git.worktree_root);
+        let config = RepoConfig {
+            engine: engine_name.clone(),
+            source_ref: sanitize_source_for_config(&engine_name, &source_ref, &git.worktree_root)?,
+            env_var_name,
+            managed_env_file: opts.env_file.clone(),
+            max_diff_rows: 100_000,
+            retention_auto_snapshots: 10,
+            pg_file_copy_method: None,
+            docker_postgres,
+            migration_paths,
+        };
+        config.save(&git.snapdb_dir.join("config.toml"))?;
+
+        let catalog = Catalog::open(&git.snapdb_dir.join("meta.db"))?;
+        let cow = OsCowBackend;
+        let fs_cap = cow.probe(&git.snapdb_dir)?;
+        catalog.save_fs_capability(&fs_cap)?;
+
+        let engine = build_engine(&config, &git, Some(source_ref.as_str()))?;
+        engine.validate_local_only()?;
+
+        let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
+        let snap_storage = build_snapshot_storage_ref(&git, &config.engine, &snap_id);
+        let source_engine_ref = resolve_engine_source_ref(&config.engine, &source_ref)?;
+        let receipt = engine
+            .create_snapshot(&source_engine_ref, &snap_storage)
+            .await?;
+
+        let migration_hash = compute_migration_hash(&git.worktree_root, &config.migration_paths);
+        let snap_rec = SnapshotRecord {
+            snapshot_id: snap_id.clone(),
+            label: Some("base".to_string()),
+            kind: "base".to_string(),
+            branch_id: None,
+            engine: config.engine.clone(),
+            storage_ref: receipt.storage_ref.clone(),
+            git_commit_sha: git.head_sha.clone(),
+            migration_hash,
+            summary_json: Some("initial base snapshot".to_string()),
+            blake3_digest: receipt.blake3_digest,
+            size_bytes: receipt.size_bytes,
+            verified: receipt.verified,
+            created_at: now_epoch_ms(),
+        };
+        catalog.insert_snapshot(&snap_rec)?;
+
+        let main_branch_name = git
+            .git_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let branch_id = format!("br_{}", Ulid::new().to_string().to_lowercase());
+        let branch_storage = build_branch_storage_ref(&git, &config.engine, &branch_id);
+        let branch_receipt = engine
+            .create_branch(&receipt.storage_ref, &branch_storage, &fs_cap)
+            .await?;
+
+        let branch_rec = BranchRecord {
+            branch_id: branch_id.clone(),
+            name: main_branch_name.clone(),
+            engine: config.engine.clone(),
+            parent_snapshot: Some(snap_id),
+            storage_ref: branch_receipt.storage_ref.clone(),
+            cow_method: branch_receipt.cow_method.clone(),
+            is_protected: true,
+            created_at: now_epoch_ms(),
+        };
+        catalog.insert_branch(&branch_rec)?;
+
+        catalog.upsert_worktree(
+            &git.worktree_id,
+            &git.worktree_root.to_string_lossy(),
+            git.git_branch.as_deref(),
+            Some(&branch_id),
+        )?;
+
+        let env_value = format_env_value(&config, &branch_rec.storage_ref, Some(&source_ref))?;
+        write_active_pointer(
+            &git.snapdb_dir,
+            &ActivePointer {
+                worktree_id: git.worktree_id.clone(),
+                db_branch: main_branch_name.clone(),
+                branch_id,
+                engine: config.engine.clone(),
+                storage_ref: branch_rec.storage_ref.clone(),
+                updated_at: now_epoch_ms(),
+            },
+        )?;
+        write_worktree_env_files(
+            &git.worktree_root,
+            &config.env_var_name,
+            &env_value,
+            config.managed_env_file.as_deref(),
+        )?;
+        ensure_gitignore_entry(&git.worktree_root, ".env.snapdb")?;
+
+        if opts.install_hook {
+            install_post_checkout_hook(&git.common_dir, &git.worktree_root, &opts.snapdb_bin)?;
+        }
+
+        let agent_file = if opts.scaffold_agent {
+            let p = scaffold_agent_instructions(&git.worktree_root)?;
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        Ok(InitResult {
+            worktree_id: git.worktree_id,
+            engine: config.engine,
+            db_branch: main_branch_name,
+            cow_method: branch_receipt.cow_method,
+            docker_postgres,
+            agent_file,
+        })
+    }
+
+    pub fn open(cwd: &Path) -> Result<Self, CoreError> {
+        let git = resolve_git_context(cwd)?;
+        let config = RepoConfig::load(&git.snapdb_dir.join("config.toml"))?;
+        let catalog = Catalog::open(&git.snapdb_dir.join("meta.db"))?;
+        let pg_dsn_guard = resolve_runtime_pg_dsn(&config, &git.worktree_root);
+        let engine = build_engine(
+            &config,
+            &git,
+            pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+        )?;
+        engine.validate_local_only()?;
+
+        Ok(Self {
+            git,
+            config,
+            catalog,
+            engine,
+            pg_dsn_guard,
+        })
+    }
+
+    pub async fn status(&self, verify: bool) -> Result<StatusReport, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        let base_stale = self.is_base_stale()?;
+        let healthy = if verify {
+            Some(self.engine.health_check(&branch.storage_ref).await.is_ok())
+        } else {
+            None
+        };
+
+        Ok(StatusReport {
+            worktree_id: self.git.worktree_id.clone(),
+            worktree_path: self.git.worktree_root.to_string_lossy().into_owned(),
+            git_branch: self.git.git_branch.clone(),
+            db_branch: branch.name,
+            branch_id: branch.branch_id,
+            engine: branch.engine,
+            storage_ref: branch.storage_ref,
+            cow_method: branch.cow_method,
+            base_stale,
+            healthy,
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<BranchSummary>, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branches = self.catalog.list_branches()?;
+        let worktrees = self.catalog.list_worktrees()?;
+        Ok(branches
+            .into_iter()
+            .map(|b| {
+                let active_worktrees = worktrees
+                    .iter()
+                    .filter(|w| w.active_branch_id.as_deref() == Some(b.branch_id.as_str()))
+                    .map(|w| w.worktree_id.clone())
+                    .collect();
+                BranchSummary {
+                    branch_id: b.branch_id,
+                    name: b.name,
+                    engine: b.engine,
+                    cow_method: b.cow_method,
+                    storage_ref: b.storage_ref,
+                    active_worktrees,
+                    is_protected: b.is_protected,
+                }
+            })
+            .collect())
+    }
+
+    pub fn log(&self, limit: usize) -> Result<Vec<LogEntry>, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let active_id = self.active_branch().ok().map(|b| b.branch_id);
+        let snaps = self
+            .catalog
+            .list_snapshots(active_id.as_deref(), limit)?;
+        Ok(snaps
+            .into_iter()
+            .map(|s| LogEntry {
+                snapshot_id: s.snapshot_id,
+                label: s.label,
+                kind: s.kind,
+                git_commit_sha: s.git_commit_sha,
+                summary: s.summary_json,
+                size_bytes: s.size_bytes,
+                verified: s.verified,
+                created_at: s.created_at,
+            })
+            .collect())
+    }
+
+    pub fn env_pair(&self) -> Result<(String, String), CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        let value = format_env_value(
+            &self.config,
+            &branch.storage_ref,
+            self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+        )?;
+        Ok((self.config.env_var_name.clone(), value))
+    }
+
+    pub async fn create_branch(
+        &self,
+        name: &str,
+        source: BranchSource,
+        switch_to: bool,
+    ) -> Result<BranchRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let sanitized = sanitize_branch_name(name);
+        if let Some(existing) = self.catalog.get_branch_by_name(&sanitized)? {
+            if switch_to {
+                self.bind_worktree_to_branch(&existing)?;
+            }
+            return Ok(existing);
+        }
+
+        let (parent_snap_id, source_storage_ref) = match source {
+            BranchSource::DefaultBase => {
+                let base = self
+                    .catalog
+                    .latest_base_snapshot()?
+                    .ok_or_else(|| CoreError::NotFound("base snapshot".to_string()))?;
+                (Some(base.snapshot_id), base.storage_ref)
+            }
+            BranchSource::SnapshotOrBranch(ref_name) => {
+                if let Some(snap) = self.catalog.find_snapshot(&ref_name)? {
+                    (Some(snap.snapshot_id), snap.storage_ref)
+                } else if let Some(br) = self.catalog.get_branch_by_name(&ref_name)? {
+                    let temp_snap = self
+                        .capture_snapshot_from(&br.storage_ref, Some(&br.branch_id), None, "manual")
+                        .await?;
+                    (Some(temp_snap.snapshot_id), temp_snap.storage_ref)
+                } else {
+                    return Err(CoreError::NotFound(ref_name));
+                }
+            }
+            BranchSource::Worktree(wt_path) => {
+                let other_git = resolve_git_context(&wt_path)?;
+                let other_wt = self
+                    .catalog
+                    .get_worktree(&other_git.worktree_id)?
+                    .ok_or_else(|| CoreError::NotFound(wt_path.display().to_string()))?;
+                let other_br_id = other_wt
+                    .active_branch_id
+                    .ok_or_else(|| CoreError::NotFound(other_git.worktree_id))?;
+                let other_br = self
+                    .catalog
+                    .get_branch_by_id(&other_br_id)?
+                    .ok_or_else(|| CoreError::NotFound(other_br_id))?;
+                let snap = self
+                    .capture_snapshot_from(
+                        &other_br.storage_ref,
+                        Some(&other_br.branch_id),
+                        Some(format!("fork-from-{}", other_br.name)),
+                        "manual",
+                    )
+                    .await?;
+                (Some(snap.snapshot_id), snap.storage_ref)
+            }
+        };
+
+        let fs_cap = self.fs_capability()?;
+        let branch_id = format!("br_{}", Ulid::new().to_string().to_lowercase());
+        let branch_storage = build_branch_storage_ref(&self.git, &self.config.engine, &branch_id);
+        let receipt = self
+            .engine
+            .create_branch(&source_storage_ref, &branch_storage, &fs_cap)
+            .await?;
+
+        let record = BranchRecord {
+            branch_id,
+            name: sanitized,
+            engine: self.config.engine.clone(),
+            parent_snapshot: parent_snap_id,
+            storage_ref: receipt.storage_ref,
+            cow_method: receipt.cow_method,
+            is_protected: false,
+            created_at: now_epoch_ms(),
+        };
+        self.catalog.insert_branch(&record)?;
+        if switch_to {
+            self.bind_worktree_to_branch(&record)?;
+        }
+        Ok(record)
+    }
+
+    pub fn switch(&self, name: &str) -> Result<BranchRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let sanitized = sanitize_branch_name(name);
+        let branch = self
+            .catalog
+            .get_branch_by_name(&sanitized)?
+            .ok_or_else(|| CoreError::NotFound(sanitized))?;
+        self.bind_worktree_to_branch(&branch)?;
+        Ok(branch)
+    }
+
+    pub async fn snapshot(
+        &self,
+        label: Option<String>,
+        kind: &str,
+    ) -> Result<SnapshotRecord, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let branch = self.active_branch()?;
+        self.capture_snapshot_from(&branch.storage_ref, Some(&branch.branch_id), label, kind)
+            .await
+    }
+
+    pub async fn diff(
+        &self,
+        base: Option<&str>,
+        target: Option<&str>,
+        opts: &DiffOptions,
+        guardrail: &GuardrailPolicy,
+    ) -> Result<DiffReport, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let active = self.active_branch()?;
+
+        let (base_label, base_ref) = match base {
+            Some(name) => self.resolve_ref(name)?,
+            None => {
+                if let Some(parent_id) = &active.parent_snapshot {
+                    let snap = self
+                        .catalog
+                        .find_snapshot(parent_id)?
+                        .ok_or_else(|| CoreError::NotFound(parent_id.clone()))?;
+                    (
+                        snap.label.unwrap_or_else(|| snap.snapshot_id.clone()),
+                        snap.storage_ref,
+                    )
+                } else {
+                    let base_snap = self
+                        .catalog
+                        .latest_base_snapshot()?
+                        .ok_or_else(|| CoreError::NotFound("base".to_string()))?;
+                    ("base".to_string(), base_snap.storage_ref)
+                }
+            }
+        };
+
+        let (target_label, target_ref) = match target {
+            Some(name) => self.resolve_ref(name)?,
+            None => (active.name.clone(), active.storage_ref.clone()),
+        };
+
+        let report = compute_diff(
+            self.engine.as_ref(),
+            &base_label,
+            &target_label,
+            &base_ref,
+            &target_ref,
+            opts,
+        )
+        .await?;
+
+        let violations = evaluate_guardrails(&report, guardrail);
+        if !violations.is_empty() {
+            return Err(CoreError::DiffGuardrailFailed(violations));
+        }
+
+        Ok(report)
+    }
+
+    pub async fn rewind(&self, target_label: Option<&str>, force: bool) -> Result<String, CoreError> {
+        let branch = self.active_branch()?;
+        let snap = match target_label {
+            Some(lbl) => self
+                .catalog
+                .find_snapshot(lbl)?
+                .ok_or_else(|| CoreError::NotFound(lbl.to_string()))?,
+            None => self
+                .catalog
+                .latest_snapshot_for_branch(&branch.branch_id)?
+                .or(self.catalog.latest_base_snapshot()?)
+                .ok_or_else(|| CoreError::NotFound("latest snapshot".to_string()))?,
+        };
+
+        let fs_cap = self.fs_capability()?;
+        execute_rewind(
+            &self.git.snapdb_dir,
+            &self.catalog,
+            self.engine.as_ref(),
+            &branch.branch_id,
+            &branch.storage_ref,
+            &snap.storage_ref,
+            &fs_cap,
+            force,
+        )
+        .await
+    }
+
+    pub async fn reset(&self, force: bool) -> Result<String, CoreError> {
+        let branch = self.active_branch()?;
+        let parent_id = branch
+            .parent_snapshot
+            .as_deref()
+            .ok_or_else(|| CoreError::NotFound("parent snapshot".to_string()))?;
+        self.rewind(Some(parent_id), force).await
+    }
+
+    pub async fn recover(&self) -> Result<Vec<String>, CoreError> {
+        recover_incomplete_ops(&self.catalog, self.engine.as_ref()).await
+    }
+
+    pub async fn run_command(&self, opts: RunOptions) -> Result<RunResult, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        if opts.ephemeral {
+            return self.run_ephemeral(opts).await;
+        }
+
+        let pre_snap = if opts.auto_rewind {
+            Some(
+                self.snapshot(Some(format!("auto-run-{}", now_epoch_ms())), "auto_run")
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let (env_key, env_val) = self.env_pair()?;
+        let status = Command::new(&opts.command)
+            .args(&opts.args)
+            .current_dir(&self.git.worktree_root)
+            .env(&env_key, &env_val)
+            .status()?;
+        let exit_code = status.code().unwrap_or(1);
+
+        let mut rewound = false;
+        let mut diff_report = None;
+        let mut diff_summary = None;
+
+        if let Some(snap) = &pre_snap {
+            let active = self.active_branch()?;
+            let report = compute_diff(
+                self.engine.as_ref(),
+                snap.label.as_deref().unwrap_or(&snap.snapshot_id),
+                &active.name,
+                &snap.storage_ref,
+                &active.storage_ref,
+                &DiffOptions::default(),
+            )
+            .await?;
+            let violations = evaluate_guardrails(&report, &opts.guardrail);
+            diff_summary = Some(compact_one_line_summary(&report));
+            diff_report = Some(report);
+
+            if exit_code != 0 || !violations.is_empty() {
+                let _ = self.rewind(Some(&snap.snapshot_id), false).await?;
+                rewound = true;
+                if !violations.is_empty() {
+                    return Err(CoreError::DiffGuardrailFailed(violations));
+                }
+            }
+        }
+
+        Ok(RunResult {
+            command_exit_code: exit_code,
+            ephemeral: false,
+            rewound,
+            diff: diff_report,
+            diff_summary,
+        })
+    }
+
+    async fn run_ephemeral(&self, opts: RunOptions) -> Result<RunResult, CoreError> {
+        let active = self.active_branch()?;
+        let temp_snap_id = format!("eph_snap_{}", Ulid::new().to_string().to_lowercase());
+        let temp_snap_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &temp_snap_id);
+        let temp_branch_id = format!("eph_br_{}", Ulid::new().to_string().to_lowercase());
+        let temp_branch_ref = build_branch_storage_ref(&self.git, &self.config.engine, &temp_branch_id);
+
+        let fs_cap = self.fs_capability()?;
+        let snap_receipt = self
+            .engine
+            .create_snapshot(&active.storage_ref, &temp_snap_ref)
+            .await?;
+        let branch_receipt = self
+            .engine
+            .create_branch(&snap_receipt.storage_ref, &temp_branch_ref, &fs_cap)
+            .await?;
+
+        let env_val = format_env_value(
+            &self.config,
+            &branch_receipt.storage_ref,
+            self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+        )?;
+
+        let status = Command::new(&opts.command)
+            .args(&opts.args)
+            .current_dir(&self.git.worktree_root)
+            .env(&self.config.env_var_name, &env_val)
+            .status();
+
+        let report_res = compute_diff(
+            self.engine.as_ref(),
+            &active.name,
+            "ephemeral",
+            &snap_receipt.storage_ref,
+            &branch_receipt.storage_ref,
+            &DiffOptions::default(),
+        )
+        .await;
+
+        let _ = self.engine.drop_storage(&branch_receipt.storage_ref).await;
+        let _ = self.engine.drop_storage(&snap_receipt.storage_ref).await;
+
+        let exit_code = status?.code().unwrap_or(1);
+        let report = report_res?;
+        let violations = evaluate_guardrails(&report, &opts.guardrail);
+        if !violations.is_empty() {
+            return Err(CoreError::DiffGuardrailFailed(violations));
+        }
+
+        let summary = compact_one_line_summary(&report);
+        Ok(RunResult {
+            command_exit_code: exit_code,
+            ephemeral: true,
+            rewound: false,
+            diff: Some(report),
+            diff_summary: Some(summary),
+        })
+    }
+
+    pub async fn handle_post_checkout(
+        &self,
+        _prev_head: &str,
+        _new_head: &str,
+        branch_flag: &str,
+    ) -> Result<Option<BranchRecord>, CoreError> {
+        if branch_flag == "0" {
+            return Ok(None);
+        }
+        ensure_no_incomplete_ops(&self.catalog)?;
+
+        let target_name = self
+            .git
+            .git_branch
+            .as_deref()
+            .map(sanitize_branch_name)
+            .unwrap_or_else(|| self.git.worktree_id.clone());
+
+        if let Some(wt) = self.catalog.get_worktree(&self.git.worktree_id)? {
+            if let Some(active_id) = wt.active_branch_id {
+                if let Some(active_br) = self.catalog.get_branch_by_id(&active_id)? {
+                    if active_br.name == target_name {
+                        return Ok(Some(active_br));
+                    }
+                }
+            }
+        }
+
+        let branch = self
+            .create_branch(&target_name, BranchSource::DefaultBase, true)
+            .await?;
+        Ok(Some(branch))
+    }
+
+    pub fn hook_install(&self, snapdb_bin: &str) -> Result<PathBuf, CoreError> {
+        install_post_checkout_hook(&self.git.common_dir, &self.git.worktree_root, snapdb_bin)
+    }
+
+    pub fn hook_uninstall(&self) -> Result<bool, CoreError> {
+        uninstall_post_checkout_hook(&self.git.common_dir, &self.git.worktree_root)
+    }
+
+    pub async fn prune_and_gc(&self) -> Result<PruneReport, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let live_paths: HashSet<String> = list_active_worktrees(&self.git.worktree_root)?
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        let mut removed_worktrees = Vec::new();
+        for wt in self.catalog.list_worktrees()? {
+            if !live_paths.contains(&wt.canonical_path) {
+                self.catalog.delete_worktree(&wt.worktree_id)?;
+                let wt_dir = self.git.snapdb_dir.join("worktrees").join(&wt.worktree_id);
+                let _ = fs::remove_dir_all(wt_dir);
+                removed_worktrees.push(wt.worktree_id);
+            }
+        }
+
+        let remaining_wts = self.catalog.list_worktrees()?;
+        let bound_branch_ids: HashSet<String> = remaining_wts
+            .into_iter()
+            .filter_map(|w| w.active_branch_id)
+            .collect();
+
+        let mut removed_branches = Vec::new();
+        for br in self.catalog.list_branches()? {
+            if br.is_protected || bound_branch_ids.contains(&br.branch_id) {
+                continue;
+            }
+            if self
+                .engine
+                .active_connections(&br.storage_ref)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                let _ = self.engine.drop_storage(&br.storage_ref).await;
+                self.catalog.delete_branch(&br.branch_id)?;
+                removed_branches.push(br.name);
+            }
+        }
+
+        let mut removed_snapshots = Vec::new();
+        let all_snaps = self.catalog.list_snapshots(None, 500)?;
+        let auto_snaps: Vec<_> = all_snaps
+            .into_iter()
+            .filter(|s| s.kind == "auto_run" || s.kind == "auto_agent")
+            .collect();
+        if auto_snaps.len() > self.config.retention_auto_snapshots {
+            for snap in auto_snaps
+                .into_iter()
+                .skip(self.config.retention_auto_snapshots)
+            {
+                let _ = self.engine.drop_storage(&snap.storage_ref).await;
+                self.catalog.delete_snapshot(&snap.snapshot_id)?;
+                removed_snapshots.push(snap.snapshot_id);
+            }
+        }
+
+        self.catalog.vacuum()?;
+        Ok(PruneReport {
+            removed_worktrees,
+            removed_branches,
+            removed_snapshots,
+        })
+    }
+
+    pub async fn doctor(&self, fix: bool, snapdb_bin: &str) -> Result<DoctorReport, CoreError> {
+        let mut checks = Vec::new();
+        let mut fixes_applied = Vec::new();
+
+        let incomplete = self.catalog.incomplete_ops()?;
+        checks.push(DoctorCheck {
+            name: "op_journal".to_string(),
+            ok: incomplete.is_empty(),
+            detail: if incomplete.is_empty() {
+                "no incomplete operations".to_string()
+            } else {
+                format!("{} incomplete op(s); run 'snapdb recover'", incomplete.len())
+            },
+        });
+
+        let mut hook_ok = is_post_checkout_hook_installed(&self.git.common_dir, &self.git.worktree_root);
+        if !hook_ok && fix {
+            self.hook_install(snapdb_bin)?;
+            hook_ok = true;
+            fixes_applied.push("reinstalled post-checkout hook".to_string());
+        }
+        checks.push(DoctorCheck {
+            name: "git_hook".to_string(),
+            ok: hook_ok,
+            detail: if hook_ok {
+                "post-checkout hook installed".to_string()
+            } else {
+                "post-checkout hook missing; run 'snapdb hook install'".to_string()
+            },
+        });
+
+        if fix && ensure_gitignore_entry(&self.git.worktree_root, ".env.snapdb")? {
+            fixes_applied.push("added .env.snapdb to .gitignore".to_string());
+        }
+
+        let fs_cap = self.fs_capability()?;
+        checks.push(DoctorCheck {
+            name: "filesystem_cow".to_string(),
+            ok: true,
+            detail: format!("method={} supports_cow={}", fs_cap.method.as_str(), fs_cap.supports_cow),
+        });
+
+        let stale = self.is_base_stale()?;
+        checks.push(DoctorCheck {
+            name: "base_freshness".to_string(),
+            ok: !stale,
+            detail: if stale {
+                "migration files changed since base snapshot".to_string()
+            } else {
+                "base snapshot up to date".to_string()
+            },
+        });
+
+        let db_ok = match self.active_branch() {
+            Ok(branch) => self.engine.health_check(&branch.storage_ref).await.is_ok(),
+            Err(_) => false,
+        };
+        checks.push(DoctorCheck {
+            name: "active_database".to_string(),
+            ok: db_ok,
+            detail: if db_ok {
+                "active branch database healthy".to_string()
+            } else {
+                "active branch database unreachable".to_string()
+            },
+        });
+
+        let ok = checks.iter().all(|c| c.ok);
+        Ok(DoctorReport {
+            ok,
+            checks,
+            fixes_applied,
+        })
+    }
+
+    fn active_branch(&self) -> Result<BranchRecord, CoreError> {
+        let wt = self
+            .catalog
+            .get_worktree(&self.git.worktree_id)?
+            .ok_or_else(|| CoreError::NotFound(self.git.worktree_id.clone()))?;
+        let branch_id = wt
+            .active_branch_id
+            .ok_or_else(|| CoreError::NotFound("active branch".to_string()))?;
+        self.catalog
+            .get_branch_by_id(&branch_id)?
+            .ok_or_else(|| CoreError::NotFound(branch_id))
+    }
+
+    fn resolve_ref(&self, name: &str) -> Result<(String, String), CoreError> {
+        if let Some(br) = self.catalog.get_branch_by_name(&sanitize_branch_name(name))? {
+            return Ok((br.name, br.storage_ref));
+        }
+        if let Some(snap) = self.catalog.find_snapshot(name)? {
+            return Ok((
+                snap.label.unwrap_or(snap.snapshot_id),
+                snap.storage_ref,
+            ));
+        }
+        Err(CoreError::NotFound(name.to_string()))
+    }
+
+    fn bind_worktree_to_branch(&self, branch: &BranchRecord) -> Result<(), CoreError> {
+        self.catalog.upsert_worktree(
+            &self.git.worktree_id,
+            &self.git.worktree_root.to_string_lossy(),
+            self.git.git_branch.as_deref(),
+            Some(&branch.branch_id),
+        )?;
+        let env_value = format_env_value(
+            &self.config,
+            &branch.storage_ref,
+            self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+        )?;
+        write_active_pointer(
+            &self.git.snapdb_dir,
+            &ActivePointer {
+                worktree_id: self.git.worktree_id.clone(),
+                db_branch: branch.name.clone(),
+                branch_id: branch.branch_id.clone(),
+                engine: branch.engine.clone(),
+                storage_ref: branch.storage_ref.clone(),
+                updated_at: now_epoch_ms(),
+            },
+        )?;
+        write_worktree_env_files(
+            &self.git.worktree_root,
+            &self.config.env_var_name,
+            &env_value,
+            self.config.managed_env_file.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    async fn capture_snapshot_from(
+        &self,
+        source_storage_ref: &str,
+        branch_id: Option<&str>,
+        label: Option<String>,
+        kind: &str,
+    ) -> Result<SnapshotRecord, CoreError> {
+        let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
+        let dest_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &snap_id);
+        let receipt = self
+            .engine
+            .create_snapshot(source_storage_ref, &dest_ref)
+            .await?;
+
+        let summary_json = if let Some(prev) = self.catalog.latest_base_snapshot()? {
+            compute_diff(
+                self.engine.as_ref(),
+                "base",
+                label.as_deref().unwrap_or(&snap_id),
+                &prev.storage_ref,
+                &receipt.storage_ref,
+                &DiffOptions::default(),
+            )
+            .await
+            .ok()
+            .map(|r| compact_one_line_summary(&r))
+        } else {
+            None
+        };
+
+        let record = SnapshotRecord {
+            snapshot_id: snap_id,
+            label,
+            kind: kind.to_string(),
+            branch_id: branch_id.map(ToString::to_string),
+            engine: self.config.engine.clone(),
+            storage_ref: receipt.storage_ref,
+            git_commit_sha: self.git.head_sha.clone(),
+            migration_hash: compute_migration_hash(
+                &self.git.worktree_root,
+                &self.config.migration_paths,
+            ),
+            summary_json,
+            blake3_digest: receipt.blake3_digest,
+            size_bytes: receipt.size_bytes,
+            verified: receipt.verified,
+            created_at: now_epoch_ms(),
+        };
+        self.catalog.insert_snapshot(&record)?;
+        Ok(record)
+    }
+
+    fn fs_capability(&self) -> Result<FsCapability, CoreError> {
+        if let Some(cached) = self.catalog.get_fs_capability(&self.git.snapdb_dir)? {
+            return Ok(cached);
+        }
+        let cow = OsCowBackend;
+        let probed = cow.probe(&self.git.snapdb_dir)?;
+        self.catalog.save_fs_capability(&probed)?;
+        Ok(probed)
+    }
+
+    fn is_base_stale(&self) -> Result<bool, CoreError> {
+        let Some(base) = self.catalog.latest_base_snapshot()? else {
+            return Ok(false);
+        };
+        let Some(base_hash) = base.migration_hash else {
+            return Ok(false);
+        };
+        let current = compute_migration_hash(&self.git.worktree_root, &self.config.migration_paths);
+        Ok(current.as_deref() != Some(base_hash.as_str()))
+    }
+}
+
+fn build_engine(
+    config: &RepoConfig,
+    git: &GitContext,
+    runtime_pg_dsn: Option<&str>,
+) -> Result<Box<dyn DatabaseEngine>, CoreError> {
+    match config.engine.as_str() {
+        "sqlite" => Ok(Box::new(SqliteEngine::new())),
+        "postgres" => {
+            let dsn = runtime_pg_dsn
+                .ok_or_else(|| {
+                    CoreError::Usage(
+                        "postgres DATABASE_URL not found in environment or .env".to_string(),
+                    )
+                })?
+                .to_string();
+            let engine = PostgresEngine::new(
+                dsn,
+                git.snapdb_dir.clone(),
+                config.pg_file_copy_method.clone(),
+                config.docker_postgres,
+            )?;
+            Ok(Box::new(engine))
+        }
+        other => Err(CoreError::Usage(format!("unsupported engine: {other}"))),
+    }
+}
+
+fn build_snapshot_storage_ref(git: &GitContext, engine: &str, snap_id: &str) -> String {
+    if engine == "postgres" {
+        let repo_id = compute_repo_short_id(&git.common_dir);
+        format!("snapdb_{repo_id}_{snap_id}")
+    } else {
+        git.snapdb_dir
+            .join("snapshots")
+            .join(snap_id)
+            .join("db.sqlite")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn build_branch_storage_ref(git: &GitContext, engine: &str, branch_id: &str) -> String {
+    if engine == "postgres" {
+        let repo_id = compute_repo_short_id(&git.common_dir);
+        format!("snapdb_{repo_id}_{branch_id}")
+    } else {
+        git.snapdb_dir
+            .join("branches")
+            .join(branch_id)
+            .join("db.sqlite")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn resolve_init_source(
+    worktree_root: &Path,
+    engine_opt: Option<String>,
+    source_opt: Option<String>,
+) -> Result<(String, String, String), CoreError> {
+    if let Some(src) = source_opt {
+        let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&src));
+        let env_var = default_env_var(&engine);
+        let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &src);
+        return Ok((engine, resolved, env_var));
+    }
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&url));
+        let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &url);
+        return Ok((engine, resolved, "DATABASE_URL".to_string()));
+    }
+
+    if let Some(url) = read_dotenv_var(&worktree_root.join(".env"), "DATABASE_URL") {
+        let engine = engine_opt.unwrap_or_else(|| infer_engine_from_source(&url));
+        let resolved = resolve_sqlite_path_if_needed(&engine, worktree_root, &url);
+        return Ok((engine, resolved, "DATABASE_URL".to_string()));
+    }
+
+    for candidate in ["dev.db", "app.db", "dev.sqlite", "prisma/dev.db"] {
+        let path = worktree_root.join(candidate);
+        if path.exists() {
+            return Ok((
+                "sqlite".to_string(),
+                path.to_string_lossy().into_owned(),
+                "DATABASE_PATH".to_string(),
+            ));
+        }
+    }
+
+    Err(CoreError::Usage(
+        "could not auto-detect database; pass --source <path-or-dsn>".to_string(),
+    ))
+}
+
+fn resolve_runtime_pg_dsn(config: &RepoConfig, worktree_root: &Path) -> Option<CredentialGuard> {
+    if config.engine != "postgres" {
+        return None;
+    }
+    if let Ok(val) = std::env::var(&config.env_var_name) {
+        return Some(CredentialGuard::new(val));
+    }
+    if let Some(val) = read_dotenv_var(&worktree_root.join(".env"), &config.env_var_name) {
+        return Some(CredentialGuard::new(val));
+    }
+    None
+}
+
+fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn infer_engine_from_source(source: &str) -> String {
+    if source.starts_with("postgres://") || source.starts_with("postgresql://") {
+        "postgres".to_string()
+    } else {
+        "sqlite".to_string()
+    }
+}
+
+fn default_env_var(engine: &str) -> String {
+    if engine == "postgres" {
+        "DATABASE_URL".to_string()
+    } else {
+        "DATABASE_PATH".to_string()
+    }
+}
+
+fn resolve_sqlite_path_if_needed(engine: &str, root: &Path, src: &str) -> String {
+    if engine != "sqlite" {
+        return src.to_string();
+    }
+    let stripped = src
+        .strip_prefix("sqlite://")
+        .or_else(|| src.strip_prefix("file:"))
+        .unwrap_or(src);
+    let p = Path::new(stripped);
+    if p.is_absolute() {
+        p.to_string_lossy().into_owned()
+    } else {
+        root.join(p).to_string_lossy().into_owned()
+    }
+}
+
+fn resolve_engine_source_ref(engine: &str, src: &str) -> Result<String, CoreError> {
+    if engine == "postgres" {
+        Ok(extract_database_name(src)?)
+    } else {
+        Ok(src.to_string())
+    }
+}
+
+fn sanitize_source_for_config(
+    engine: &str,
+    src: &str,
+    worktree_root: &Path,
+) -> Result<String, CoreError> {
+    if engine == "postgres" {
+        Ok(extract_database_name(src)?)
+    } else if let Ok(rel) = Path::new(src).strip_prefix(worktree_root) {
+        Ok(rel.to_string_lossy().into_owned())
+    } else {
+        Ok(src.to_string())
+    }
+}
+
+fn format_env_value(
+    config: &RepoConfig,
+    storage_ref: &str,
+    runtime_pg_dsn: Option<&str>,
+) -> Result<String, CoreError> {
+    if config.engine == "postgres" {
+        let base_dsn = runtime_pg_dsn.ok_or_else(|| {
+            CoreError::Usage("postgres DATABASE_URL missing from environment".to_string())
+        })?;
+        Ok(rewrite_dsn_database(base_dsn, storage_ref)?)
+    } else {
+        Ok(storage_ref.to_string())
+    }
+}
+
+fn sanitize_branch_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn detect_migration_paths(root: &Path) -> Vec<String> {
+    let candidates = [
+        "migrations",
+        "prisma/migrations",
+        "prisma/schema.prisma",
+        "db/migrate",
+        "alembic/versions",
+        "drizzle",
+    ];
+    candidates
+        .into_iter()
+        .filter(|c| root.join(c).exists())
+        .map(ToString::to_string)
+        .collect()
+}
