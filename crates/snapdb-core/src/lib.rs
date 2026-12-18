@@ -18,9 +18,9 @@ pub use error::{
 pub use events::EventSink;
 pub use guard::{CredentialGuard, ScopeGuard};
 pub use ops::{
-    BranchSource, BranchSummary, DoctorCheck, DoctorReport, InitOptions, InitResult, LogEntry,
-    PromoteResult, PruneReport, RefreshBaseResult, RewindPreview, RunOptions, RunResult, SnapDb,
-    StatusReport, TableRowsPage,
+    BranchSource, BranchSummary, CiRunOptions, CiRunReport, CiWorkerOutcome, DoctorCheck,
+    DoctorReport, InitOptions, InitResult, LogEntry, PromoteResult, PruneReport, RefreshBaseResult,
+    RewindPreview, RunOptions, RunResult, SnapDb, StatusReport, TableRowsPage,
 };
 pub use orm::{detect_orms, DetectedOrm};
 pub use pointers::ActivePointer;

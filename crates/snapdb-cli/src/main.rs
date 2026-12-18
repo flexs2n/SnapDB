@@ -7,7 +7,8 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use serde_json::json;
 use snapdb_core::{
-    BranchSource, CoreError, EventSink, InitOptions, RunOptions, SnapDb, EXIT_OK,
+    BranchSource, CiRunOptions, CoreError, EventSink, InitOptions, RunOptions, SnapDb, EXIT_OK,
+    EXIT_RUNTIME_ERR,
 };
 use snapdb_diff::{
     format_markdown, format_sql_patch, format_terminal, DiffOptions, GuardrailPolicy,
@@ -159,6 +160,10 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:5432")]
         upstream: String,
     },
+    Ci {
+        #[command(subcommand)]
+        action: CiAction,
+    },
     Completions {
         #[arg(value_enum)]
         shell: Shell,
@@ -174,6 +179,16 @@ enum Commands {
 enum HookAction {
     Install,
     Uninstall,
+}
+
+#[derive(Subcommand)]
+enum CiAction {
+    Run {
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(required = true, trailing_var_arg = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -671,6 +686,36 @@ async fn dispatch(
             .map_err(|e| CoreError::Usage(e.to_string()))?;
             Ok(EXIT_OK)
         }
+        Commands::Ci { action } => match action {
+            CiAction::Run { workers, cmd } => {
+                let snapdb = SnapDb::open(cwd)?;
+                let (program, args) = cmd
+                    .split_first()
+                    .ok_or_else(|| CoreError::Usage("missing command after '--'".to_string()))?;
+                let report = snapdb
+                    .ci_run(CiRunOptions {
+                        workers,
+                        command: program.clone(),
+                        args: args.to_vec(),
+                    })
+                    .await?;
+                if as_json {
+                    print_json_ok("ci", &report);
+                } else {
+                    for outcome in &report.outcomes {
+                        println!(
+                            "worker {}: exit={} ({}ms)",
+                            outcome.worker_id, outcome.exit_code, outcome.duration_ms
+                        );
+                    }
+                }
+                if report.all_passed {
+                    Ok(EXIT_OK)
+                } else {
+                    Ok(EXIT_RUNTIME_ERR)
+                }
+            }
+        },
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "snapdb", &mut std::io::stdout());
@@ -730,6 +775,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Export { .. } => "export",
         Commands::Import { .. } => "import",
         Commands::Proxy { .. } => "proxy",
+        Commands::Ci { .. } => "ci",
         Commands::Completions { .. } => "completions",
         Commands::InternalHook { .. } => "_hook",
     }

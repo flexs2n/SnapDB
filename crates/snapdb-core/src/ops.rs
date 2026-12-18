@@ -173,6 +173,28 @@ pub struct PruneReport {
     pub removed_snapshots: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CiRunOptions {
+    pub workers: usize,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiWorkerOutcome {
+    pub worker_id: usize,
+    pub storage_ref: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiRunReport {
+    pub workers: usize,
+    pub all_passed: bool,
+    pub outcomes: Vec<CiWorkerOutcome>,
+}
+
 pub struct SnapDb {
     pub git: GitContext,
     pub config: RepoConfig,
@@ -789,6 +811,85 @@ impl SnapDb {
             true,
         )
         .await
+    }
+
+    pub async fn ci_run(&self, opts: CiRunOptions) -> Result<CiRunReport, CoreError> {
+        ensure_no_incomplete_ops(&self.catalog)?;
+        let worker_count = opts.workers.clamp(1, 64);
+        let base = self
+            .catalog
+            .latest_base_snapshot()?
+            .ok_or_else(|| CoreError::NotFound("base snapshot".to_string()))?;
+        let fs_cap = self.fs_capability()?;
+
+        let mut worker_refs = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let worker_id = format!(
+                "ci_w{idx}_{}",
+                Ulid::new().to_string().to_lowercase()
+            );
+            let branch_ref = build_branch_storage_ref(&self.git, &self.config.engine, &worker_id);
+            let receipt = self
+                .engine
+                .create_branch(&base.storage_ref, &branch_ref, &fs_cap)
+                .await?;
+            let env_val = format_env_value(
+                &self.config,
+                &receipt.storage_ref,
+                self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+            )?;
+            worker_refs.push((idx, receipt.storage_ref, env_val));
+        }
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for (idx, storage_ref, env_val) in &worker_refs {
+            let worker_id = *idx;
+            let storage = storage_ref.clone();
+            let env_key = self.config.env_var_name.clone();
+            let env_val = env_val.clone();
+            let cmd = opts.command.clone();
+            let args = opts.args.clone();
+            let cwd = self.git.worktree_root.clone();
+            let total = worker_count.to_string();
+
+            handles.push(tokio::spawn(async move {
+                let start = std::time::Instant::now();
+                let status = tokio::process::Command::new(&cmd)
+                    .args(&args)
+                    .current_dir(&cwd)
+                    .env(&env_key, &env_val)
+                    .env("SNAPDB_CI_WORKER_ID", worker_id.to_string())
+                    .env("SNAPDB_CI_WORKERS", &total)
+                    .status()
+                    .await;
+                let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+                CiWorkerOutcome {
+                    worker_id,
+                    storage_ref: storage,
+                    exit_code,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }
+            }));
+        }
+
+        let mut outcomes = Vec::with_capacity(worker_count);
+        for handle in handles {
+            if let Ok(outcome) = handle.await {
+                outcomes.push(outcome);
+            }
+        }
+        outcomes.sort_by_key(|o| o.worker_id);
+
+        for (_, storage_ref, _) in &worker_refs {
+            let _ = self.engine.drop_storage(storage_ref).await;
+        }
+
+        let all_passed = outcomes.iter().all(|o| o.exit_code == 0);
+        Ok(CiRunReport {
+            workers: worker_count,
+            all_passed,
+            outcomes,
+        })
     }
 
     pub async fn diff_table_rows_page(
