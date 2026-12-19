@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -8,8 +9,26 @@ const PG_GSSENC_REQUEST_CODE: u32 = 80_877_104;
 const PG_CANCEL_REQUEST_CODE: u32 = 80_877_102;
 const PG_PROTOCOL_V3: u32 = 196_608;
 const MAX_STARTUP_PACKET_BYTES: usize = 64 * 1024;
+const STARTUP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn rewrite_postgres_startup(
+    client: &mut TcpStream,
+    target_database: &str,
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(
+        STARTUP_IO_TIMEOUT,
+        rewrite_postgres_startup_inner(client, target_database),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "postgres startup handshake timed out",
+        )
+    })?
+}
+
+async fn rewrite_postgres_startup_inner(
     client: &mut TcpStream,
     target_database: &str,
 ) -> io::Result<Vec<u8>> {

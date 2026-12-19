@@ -11,8 +11,8 @@ use snapdb_core::{
     RunOptions, SnapDb,
 };
 use snapdb_diff::{
-    DiffOptions, GuardrailPolicy, RowDiffOptions, format_markdown, format_sql_patch,
-    format_terminal,
+    DiffOptions, GuardrailPolicy, RowDiffOptions, SqlDialect, format_markdown,
+    format_sql_patch_for_dialect, format_terminal,
 };
 
 use crate::output::{print_error, print_json_ok};
@@ -667,7 +667,8 @@ async fn dispatch(
                 if markdown {
                     print!("{}", format_markdown(&report));
                 } else if sql {
-                    println!("{}", format_sql_patch(&report));
+                    let dialect = SqlDialect::from_engine(&snapdb.config.engine);
+                    println!("{}", format_sql_patch_for_dialect(&report, dialect));
                 } else {
                     print!("{}", format_terminal(&report));
                 }
@@ -678,7 +679,8 @@ async fn dispatch(
             } else if markdown {
                 print!("{}", format_markdown(&report));
             } else if sql {
-                println!("{}", format_sql_patch(&report));
+                let dialect = SqlDialect::from_engine(&snapdb.config.engine);
+                println!("{}", format_sql_patch_for_dialect(&report, dialect));
             } else {
                 print!("{}", format_terminal(&report));
             }
@@ -950,7 +952,12 @@ async fn dispatch(
                 &snapdb.git.snapdb_dir,
                 &snapdb.git.worktree_id,
             );
-            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    let _ = tx.send(true);
+                }
+            });
             eprintln!(
                 "[snapdb] proxy listening on 127.0.0.1:{port} -> {upstream_addr} (watching {})",
                 pointer_path.display()

@@ -19,7 +19,7 @@ cargo test --workspace
 
 ```bash
 SNAPDB_TEST_PG_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres" \
-  cargo test -p snapdb-engine-postgres -- --ignored
+  cargo test -p snapdb-engine-postgres -- --nocapture
 ```
 
 ## Engineering Standards

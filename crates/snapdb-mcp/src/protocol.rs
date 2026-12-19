@@ -138,6 +138,46 @@ pub fn tool_definitions() -> Value {
                         "force": { "type": "boolean" }
                     }
                 }
+            },
+            {
+                "name": "snapdb_branch_create",
+                "description": "Create a new isolated CoW database branch from base or a specified branch/snapshot.",
+                "annotations": { "idempotentHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "from": { "type": "string" },
+                        "switch": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "snapdb_branch_switch",
+                "description": "Switch the active worktree to an existing database branch.",
+                "annotations": { "idempotentHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "snapdb_run_ephemeral",
+                "description": "Dry-run a command against a throwaway CoW clone, return the diff and output, and discard changes.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "fail_on_destructive": { "type": "boolean" }
+                    }
+                }
             }
         ]
     })

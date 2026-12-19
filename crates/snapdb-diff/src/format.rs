@@ -101,7 +101,39 @@ pub fn format_markdown(report: &DiffReport) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    Postgres,
+    Sqlite,
+    Mysql,
+    DuckDb,
+}
+
+impl SqlDialect {
+    pub fn from_engine(engine: &str) -> Self {
+        match engine {
+            "sqlite" => Self::Sqlite,
+            "mysql" => Self::Mysql,
+            "duckdb" => Self::DuckDb,
+            _ => Self::Postgres,
+        }
+    }
+
+    fn quote(self, ident: &str) -> String {
+        match self {
+            Self::Mysql => format!("`{}`", ident.replace('`', "``")),
+            Self::Postgres | Self::Sqlite | Self::DuckDb => {
+                format!("\"{}\"", ident.replace('"', "\"\""))
+            }
+        }
+    }
+}
+
 pub fn format_sql_patch(report: &DiffReport) -> String {
+    format_sql_patch_for_dialect(report, SqlDialect::Postgres)
+}
+
+pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) -> String {
     let mut lines = Vec::new();
     for change in &report.schema_changes {
         match change {
@@ -119,21 +151,29 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                             .as_deref()
                             .map(|d| format!(" DEFAULT {d}"))
                             .unwrap_or_default();
-                        format!("\"{}\" {}{null_clause}{def_clause}", c.name, c.sql_type)
+                        format!(
+                            "{} {}{null_clause}{def_clause}",
+                            dialect.quote(&c.name),
+                            c.sql_type
+                        )
                     })
                     .collect();
                 if !primary_key.is_empty() {
                     let pk_cols = primary_key
                         .iter()
-                        .map(|c| format!("\"{c}\""))
+                        .map(|c| dialect.quote(c))
                         .collect::<Vec<_>>()
                         .join(", ");
                     defs.push(format!("PRIMARY KEY ({pk_cols})"));
                 }
-                lines.push(format!("CREATE TABLE \"{table}\" ({});", defs.join(", ")));
+                lines.push(format!(
+                    "CREATE TABLE {} ({});",
+                    dialect.quote(table),
+                    defs.join(", ")
+                ));
             }
             SchemaChange::TableDropped { table } => {
-                lines.push(format!("DROP TABLE \"{table}\";"));
+                lines.push(format!("DROP TABLE {};", dialect.quote(table)));
             }
             SchemaChange::ColumnAdded {
                 table,
@@ -148,11 +188,17 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                     .map(|d| format!(" DEFAULT {d}"))
                     .unwrap_or_default();
                 lines.push(format!(
-                    "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {sql_type}{null_clause}{def_clause};"
+                    "ALTER TABLE {} ADD COLUMN {} {sql_type}{null_clause}{def_clause};",
+                    dialect.quote(table),
+                    dialect.quote(column)
                 ));
             }
             SchemaChange::ColumnDropped { table, column } => {
-                lines.push(format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\";"));
+                lines.push(format!(
+                    "ALTER TABLE {} DROP COLUMN {};",
+                    dialect.quote(table),
+                    dialect.quote(column)
+                ));
             }
             SchemaChange::ColumnModified {
                 table,
@@ -161,25 +207,48 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 to_nullable,
                 to_default,
                 ..
-            } => {
-                lines.push(format!(
-                    "ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" TYPE {to_type};"
-                ));
-                if *to_nullable {
+            } => match dialect {
+                SqlDialect::Sqlite => {}
+                SqlDialect::Mysql => {
+                    let null_clause = if *to_nullable { " NULL" } else { " NOT NULL" };
+                    let def_clause = to_default
+                        .as_deref()
+                        .map(|d| format!(" DEFAULT {d}"))
+                        .unwrap_or_default();
                     lines.push(format!(
-                        "ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" DROP NOT NULL;"
-                    ));
-                } else {
-                    lines.push(format!(
-                        "ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" SET NOT NULL;"
-                    ));
-                }
-                if let Some(def) = to_default {
-                    lines.push(format!(
-                        "ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" SET DEFAULT {def};"
+                        "ALTER TABLE {} MODIFY COLUMN {} {to_type}{null_clause}{def_clause};",
+                        dialect.quote(table),
+                        dialect.quote(column)
                     ));
                 }
-            }
+                SqlDialect::Postgres | SqlDialect::DuckDb => {
+                    lines.push(format!(
+                        "ALTER TABLE {} ALTER COLUMN {} TYPE {to_type};",
+                        dialect.quote(table),
+                        dialect.quote(column)
+                    ));
+                    if *to_nullable {
+                        lines.push(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL;",
+                            dialect.quote(table),
+                            dialect.quote(column)
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;",
+                            dialect.quote(table),
+                            dialect.quote(column)
+                        ));
+                    }
+                    if let Some(def) = to_default {
+                        lines.push(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {def};",
+                            dialect.quote(table),
+                            dialect.quote(column)
+                        ));
+                    }
+                }
+            },
             SchemaChange::IndexAdded {
                 table,
                 index,
@@ -189,15 +258,17 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 let uniq = if *unique { "UNIQUE " } else { "" };
                 let cols = columns
                     .iter()
-                    .map(|c| format!("\"{c}\""))
+                    .map(|c| dialect.quote(c))
                     .collect::<Vec<_>>()
                     .join(", ");
                 lines.push(format!(
-                    "CREATE {uniq}INDEX \"{index}\" ON \"{table}\" ({cols});"
+                    "CREATE {uniq}INDEX {} ON {} ({cols});",
+                    dialect.quote(index),
+                    dialect.quote(table)
                 ));
             }
             SchemaChange::IndexDropped { index, .. } => {
-                lines.push(format!("DROP INDEX \"{index}\";"));
+                lines.push(format!("DROP INDEX {};", dialect.quote(index)));
             }
             SchemaChange::IndexModified {
                 table,
@@ -205,15 +276,17 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 unique,
                 columns,
             } => {
-                lines.push(format!("DROP INDEX \"{index}\";"));
+                lines.push(format!("DROP INDEX {};", dialect.quote(index)));
                 let uniq = if *unique { "UNIQUE " } else { "" };
                 let cols = columns
                     .iter()
-                    .map(|c| format!("\"{c}\""))
+                    .map(|c| dialect.quote(c))
                     .collect::<Vec<_>>()
                     .join(", ");
                 lines.push(format!(
-                    "CREATE {uniq}INDEX \"{index}\" ON \"{table}\" ({cols});"
+                    "CREATE {uniq}INDEX {} ON {} ({cols});",
+                    dialect.quote(index),
+                    dialect.quote(table)
                 ));
             }
             SchemaChange::ForeignKeyAdded {
@@ -222,19 +295,23 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 ref_table,
                 ref_columns,
             } => {
-                let cols = columns
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let refs = ref_columns
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                lines.push(format!(
-                    "ALTER TABLE \"{table}\" ADD FOREIGN KEY ({cols}) REFERENCES \"{ref_table}\" ({refs});"
-                ));
+                if dialect != SqlDialect::Sqlite {
+                    let cols = columns
+                        .iter()
+                        .map(|c| dialect.quote(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let refs = ref_columns
+                        .iter()
+                        .map(|c| dialect.quote(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        "ALTER TABLE {} ADD FOREIGN KEY ({cols}) REFERENCES {} ({refs});",
+                        dialect.quote(table),
+                        dialect.quote(ref_table)
+                    ));
+                }
             }
             SchemaChange::ViewAdded { view, definition }
             | SchemaChange::ViewModified { view, definition } => {
@@ -242,11 +319,16 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 if trimmed.to_ascii_uppercase().starts_with("CREATE") {
                     lines.push(format!("{trimmed};"));
                 } else {
-                    lines.push(format!("CREATE OR REPLACE VIEW \"{view}\" AS {trimmed};"));
+                    let create_kw = if dialect == SqlDialect::Sqlite {
+                        "CREATE VIEW"
+                    } else {
+                        "CREATE OR REPLACE VIEW"
+                    };
+                    lines.push(format!("{create_kw} {} AS {trimmed};", dialect.quote(view)));
                 }
             }
             SchemaChange::ViewDropped { view } => {
-                lines.push(format!("DROP VIEW \"{view}\";"));
+                lines.push(format!("DROP VIEW {};", dialect.quote(view)));
             }
             SchemaChange::TriggerAdded { definition, .. }
             | SchemaChange::TriggerModified { definition, .. } => {
@@ -256,7 +338,7 @@ pub fn format_sql_patch(report: &DiffReport) -> String {
                 }
             }
             SchemaChange::TriggerDropped { trigger, .. } => {
-                lines.push(format!("DROP TRIGGER \"{trigger}\";"));
+                lines.push(format!("DROP TRIGGER {};", dialect.quote(trigger)));
             }
             SchemaChange::ForeignKeyDropped { .. }
             | SchemaChange::CheckConstraintAdded { .. }

@@ -188,6 +188,72 @@ async fn handle_tool_call(repo_path: &Path, id: Value, params: Value) -> JsonRpc
                 .await
                 .map(|op_id| json!({ "op_id": op_id, "status": "committed" }))
         }
+        "snapdb_branch_create" => {
+            let Some(name) = args.get("name").and_then(Value::as_str) else {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing required argument 'name'".to_string(),
+                );
+            };
+            let source = match args.get("from").and_then(Value::as_str) {
+                Some(ref_name) => snapdb_core::BranchSource::SnapshotOrBranch(ref_name.to_string()),
+                None => snapdb_core::BranchSource::DefaultBase,
+            };
+            let switch_to = args.get("switch").and_then(Value::as_bool).unwrap_or(true);
+            snapdb
+                .create_branch(name, source, switch_to)
+                .await
+                .and_then(|r| to_value_result(&r))
+        }
+        "snapdb_branch_switch" => {
+            let Some(name) = args.get("name").and_then(Value::as_str) else {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing required argument 'name'".to_string(),
+                );
+            };
+            snapdb.switch(name).and_then(|r| to_value_result(&r))
+        }
+        "snapdb_run_ephemeral" => {
+            let Some(command) = args.get("command").and_then(Value::as_str) else {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing required argument 'command'".to_string(),
+                );
+            };
+            let cmd_args: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fail_on_destructive = args
+                .get("fail_on_destructive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            snapdb
+                .run_command(snapdb_core::RunOptions {
+                    command: command.to_string(),
+                    args: cmd_args,
+                    auto_rewind: false,
+                    ephemeral: true,
+                    capture_output: true,
+                    guardrail: GuardrailPolicy {
+                        fail_on_destructive,
+                        max_deletes: None,
+                        fail_on_schema_drift: false,
+                    },
+                })
+                .await
+                .and_then(|r| to_value_result(&r))
+        }
         unknown => {
             return JsonRpcResponse::err(
                 id,
@@ -327,7 +393,7 @@ mod tests {
                 .as_array()
                 .expect("arr")
                 .len(),
-            7
+            10
         );
 
         let resources = handle_request(

@@ -108,7 +108,7 @@ fn mcp_stdio_server_handles_tools_and_resources_end_to_end() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
 
     let status_text = responses[2]["result"]["content"][0]["text"]
         .as_str()

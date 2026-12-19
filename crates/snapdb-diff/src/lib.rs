@@ -6,7 +6,10 @@ pub mod schema_diff;
 use serde::{Deserialize, Serialize};
 use snapdb_engine::{DatabaseEngine, EngineError};
 
-pub use format::{compact_one_line_summary, format_markdown, format_sql_patch, format_terminal};
+pub use format::{
+    SqlDialect, compact_one_line_summary, format_markdown, format_sql_patch,
+    format_sql_patch_for_dialect, format_terminal,
+};
 pub use guardrail::{GuardrailPolicy, GuardrailViolation, evaluate_guardrails};
 pub use row_diff::{
     ColumnDelta, RowChange, RowDiffOptions, TableRowDiff, diff_table_rows, merge_join_sorted_slices,
