@@ -8,7 +8,8 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
 
 Hide
-Type "rm -rf /tmp/snapdb-demo && mkdir -p /tmp/snapdb-demo/app && cd /tmp/snapdb-demo/app" Enter
+Type "export PS1='$ '" Enter
+Type "chmod -R u+w /tmp/snapdb-demo 2>/dev/null || true; rm -rf /tmp/snapdb-demo && mkdir -p /tmp/snapdb-demo/app && cd /tmp/snapdb-demo/app" Enter
 Type "git init -b main && git config user.name Dev && git config user.email dev@local" Enter
 Type `sqlite3 dev.db "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users VALUES (1,'alice@acme.com'),(2,'bob@acme.com');"` Enter
 Type "echo '# demo' > README.md && git add . && git commit -m 'init'" Enter

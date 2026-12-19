@@ -16,6 +16,8 @@ SnapDB closes that gap without cloud lock-in, without replacing your database en
 
 ## See It in Action
 
+![SnapDB Worktree & Guardrail Demo](docs/demo.gif)
+
 > Reproducible [VHS](https://github.com/charmbracelet/vhs) script: [`docs/demo.tape`](docs/demo.tape) (`vhs docs/demo.tape`).
 
 ```console
