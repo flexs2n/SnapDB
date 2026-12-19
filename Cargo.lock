@@ -1471,7 +1471,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snapdb-anonymize"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "regex",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-cow"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-diff"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-engine-duckdb"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-engine-mysql"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-engine-postgres"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "snapdb-cow",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-engine-sqlite"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-proxy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
  "snapdb-core",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "snapdb-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossterm",
  "ratatui",

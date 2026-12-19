@@ -4,6 +4,8 @@ All notable changes to SnapDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
 ### Added
 - **Core & CLI:** Zero-daemon local database branching, worktree isolation (`<git-common-dir>/snapdb/`), `snapdb run` (`--ephemeral`, `--auto-rewind`, `--fail-on-destructive`, `--max-deletes`, `--fail-on-schema-drift`), `snapdb branch delete`, `snapdb snapshot delete`, `snapdb refresh-base`, `snapdb promote`, `snapdb recover`, `snapdb prune [--all]`, `snapdb gc`, `snapdb doctor [--fix]`, `snapdb env --format sh|powershell|dotenv|json`, `snapdb ci run --workers`, `snapdb ui`, and `snapdb completions`.
 - **Cross-Process Concurrency:** Advisory OS file lock (`snapdb.lock`) coordinating catalog and storage mutations across sibling worktrees and parallel agents.
