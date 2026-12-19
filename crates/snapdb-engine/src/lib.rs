@@ -107,6 +107,9 @@ pub trait DatabaseEngine: Send + Sync {
     async fn storage_size_bytes(&self, target_ref: &str) -> u64 {
         std::fs::metadata(target_ref).map(|m| m.len()).unwrap_or(0)
     }
+    async fn sweep_orphaned_ephemeral(&self, _repo_prefix: &str) -> Result<usize, EngineError> {
+        Ok(0)
+    }
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError>;
     async fn estimate_row_count(&self, target_ref: &str, table: &str)
     -> Result<usize, EngineError>;

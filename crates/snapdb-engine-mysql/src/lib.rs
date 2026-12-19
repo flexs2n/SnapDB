@@ -365,6 +365,34 @@ impl DatabaseEngine for MysqlEngine {
             .unwrap_or(0)
     }
 
+    async fn sweep_orphaned_ephemeral(&self, repo_prefix: &str) -> Result<usize, EngineError> {
+        let this = self.clone();
+        let prefix = repo_prefix.replace('\'', "''");
+        tokio::task::spawn_blocking(move || {
+            let sql = format!(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+                 WHERE SCHEMA_NAME LIKE '{prefix}_eph_%'
+                    OR SCHEMA_NAME LIKE '{prefix}_ci_w%'
+                    OR SCHEMA_NAME LIKE '{prefix}_guard_%'"
+            );
+            let out = this.run_sql(None, &sql)?;
+            let mut dropped = 0usize;
+            for line in out.lines() {
+                let db_name = line.trim();
+                if db_name.is_empty() {
+                    continue;
+                }
+                let drop_sql = format!("DROP DATABASE IF EXISTS {}", quote_ident(db_name));
+                if this.run_sql(None, &drop_sql).is_ok() {
+                    dropped += 1;
+                }
+            }
+            Ok(dropped)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+    }
+
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError> {
         let this = self.clone();
         let db = target_ref.to_string();

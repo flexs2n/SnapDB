@@ -127,6 +127,13 @@ impl SqlDialect {
             }
         }
     }
+
+    fn quote_qualified(self, name: &str) -> String {
+        name.split('.')
+            .map(|part| self.quote(part))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
 }
 
 pub fn format_sql_patch(report: &DiffReport) -> String {
@@ -168,12 +175,12 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                 }
                 lines.push(format!(
                     "CREATE TABLE {} ({});",
-                    dialect.quote(table),
+                    dialect.quote_qualified(table),
                     defs.join(", ")
                 ));
             }
             SchemaChange::TableDropped { table } => {
-                lines.push(format!("DROP TABLE {};", dialect.quote(table)));
+                lines.push(format!("DROP TABLE {};", dialect.quote_qualified(table)));
             }
             SchemaChange::ColumnAdded {
                 table,
@@ -189,14 +196,14 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                     .unwrap_or_default();
                 lines.push(format!(
                     "ALTER TABLE {} ADD COLUMN {} {sql_type}{null_clause}{def_clause};",
-                    dialect.quote(table),
+                    dialect.quote_qualified(table),
                     dialect.quote(column)
                 ));
             }
             SchemaChange::ColumnDropped { table, column } => {
                 lines.push(format!(
                     "ALTER TABLE {} DROP COLUMN {};",
-                    dialect.quote(table),
+                    dialect.quote_qualified(table),
                     dialect.quote(column)
                 ));
             }
@@ -217,33 +224,33 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                         .unwrap_or_default();
                     lines.push(format!(
                         "ALTER TABLE {} MODIFY COLUMN {} {to_type}{null_clause}{def_clause};",
-                        dialect.quote(table),
+                        dialect.quote_qualified(table),
                         dialect.quote(column)
                     ));
                 }
                 SqlDialect::Postgres | SqlDialect::DuckDb => {
                     lines.push(format!(
                         "ALTER TABLE {} ALTER COLUMN {} TYPE {to_type};",
-                        dialect.quote(table),
+                        dialect.quote_qualified(table),
                         dialect.quote(column)
                     ));
                     if *to_nullable {
                         lines.push(format!(
                             "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL;",
-                            dialect.quote(table),
+                            dialect.quote_qualified(table),
                             dialect.quote(column)
                         ));
                     } else {
                         lines.push(format!(
                             "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;",
-                            dialect.quote(table),
+                            dialect.quote_qualified(table),
                             dialect.quote(column)
                         ));
                     }
                     if let Some(def) = to_default {
                         lines.push(format!(
                             "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {def};",
-                            dialect.quote(table),
+                            dialect.quote_qualified(table),
                             dialect.quote(column)
                         ));
                     }
@@ -264,7 +271,7 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                 lines.push(format!(
                     "CREATE {uniq}INDEX {} ON {} ({cols});",
                     dialect.quote(index),
-                    dialect.quote(table)
+                    dialect.quote_qualified(table)
                 ));
             }
             SchemaChange::IndexDropped { index, .. } => {
@@ -286,7 +293,7 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                 lines.push(format!(
                     "CREATE {uniq}INDEX {} ON {} ({cols});",
                     dialect.quote(index),
-                    dialect.quote(table)
+                    dialect.quote_qualified(table)
                 ));
             }
             SchemaChange::ForeignKeyAdded {
@@ -308,8 +315,8 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                         .join(", ");
                     lines.push(format!(
                         "ALTER TABLE {} ADD FOREIGN KEY ({cols}) REFERENCES {} ({refs});",
-                        dialect.quote(table),
-                        dialect.quote(ref_table)
+                        dialect.quote_qualified(table),
+                        dialect.quote_qualified(ref_table)
                     ));
                 }
             }
@@ -324,11 +331,14 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
                     } else {
                         "CREATE OR REPLACE VIEW"
                     };
-                    lines.push(format!("{create_kw} {} AS {trimmed};", dialect.quote(view)));
+                    lines.push(format!(
+                        "{create_kw} {} AS {trimmed};",
+                        dialect.quote_qualified(view)
+                    ));
                 }
             }
             SchemaChange::ViewDropped { view } => {
-                lines.push(format!("DROP VIEW {};", dialect.quote(view)));
+                lines.push(format!("DROP VIEW {};", dialect.quote_qualified(view)));
             }
             SchemaChange::TriggerAdded { definition, .. }
             | SchemaChange::TriggerModified { definition, .. } => {

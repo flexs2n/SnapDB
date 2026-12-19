@@ -227,6 +227,7 @@ impl SnapDb {
         let cleanup_dir = git.snapdb_dir.clone();
         let init_guard = ScopeGuard::new(move || {
             if !dir_existed {
+                make_tree_writable(&cleanup_dir);
                 let _ = fs::remove_dir_all(&cleanup_dir);
             } else {
                 let _ = fs::remove_file(cleanup_dir.join("config.toml"));
@@ -713,6 +714,7 @@ impl SnapDb {
     }
 
     pub async fn refresh_base(&self, from_active: bool) -> Result<RefreshBaseResult, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let source_ref = if from_active {
             self.active_branch()?.storage_ref
@@ -1443,11 +1445,14 @@ impl SnapDb {
 
         let recovery_dir = self.git.snapdb_dir.join("recovery");
         if recovery_dir.exists() {
+            make_tree_writable(&recovery_dir);
             let _ = fs::remove_dir_all(&recovery_dir);
         }
 
         sweep_ephemeral_dirs(&self.git.snapdb_dir.join("branches"));
         sweep_ephemeral_dirs(&self.git.snapdb_dir.join("snapshots"));
+        let repo_prefix = format!("snapdb_{}", compute_repo_short_id(&self.git.common_dir));
+        let _ = self.engine.sweep_orphaned_ephemeral(&repo_prefix).await;
 
         self.catalog.vacuum()?;
         Ok(PruneReport {
@@ -1881,7 +1886,42 @@ fn sweep_ephemeral_dirs(parent: &Path) {
         if (name.starts_with("eph_") || name.starts_with("ci_w") || name.starts_with("guard_"))
             && entry.path().is_dir()
         {
+            make_tree_writable(&entry.path());
             let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn make_tree_writable(path: &Path) {
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                make_tree_writable(&p);
+            } else {
+                clear_readonly(&p);
+            }
+        }
+    }
+    clear_readonly(path);
+}
+
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if meta.is_dir() { 0o755 } else { 0o644 };
+                perms.set_mode(mode);
+            }
+            #[cfg(not(unix))]
+            {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+            }
+            let _ = fs::set_permissions(path, perms);
         }
     }
 }

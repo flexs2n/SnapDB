@@ -298,6 +298,37 @@ impl DatabaseEngine for PostgresEngine {
         query_database_size(&admin, target_ref).await.unwrap_or(0)
     }
 
+    async fn sweep_orphaned_ephemeral(&self, repo_prefix: &str) -> Result<usize, EngineError> {
+        let admin = self.connect_admin().await?;
+        let p_eph = format!("{repo_prefix}_eph_%");
+        let p_ci = format!("{repo_prefix}_ci_w%");
+        let p_guard = format!("{repo_prefix}_guard_%");
+        let rows = admin
+            .query(
+                "SELECT datname FROM pg_database
+                 WHERE (datname LIKE $1 OR datname LIKE $2 OR datname LIKE $3)
+                   AND NOT datistemplate",
+                &[&p_eph, &p_ci, &p_guard],
+            )
+            .await
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let mut dropped = 0usize;
+        for row in rows {
+            let db_name: String = row.get(0);
+            if query_active_connections(&admin, &db_name)
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                let sql = format!("DROP DATABASE IF EXISTS {}", quote_ident(&db_name));
+                if admin.batch_execute(&sql).await.is_ok() {
+                    dropped += 1;
+                }
+            }
+        }
+        Ok(dropped)
+    }
+
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError> {
         let client = self.connect_database(target_ref).await?;
         introspect::introspect_schema(&client).await

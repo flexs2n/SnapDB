@@ -339,6 +339,22 @@ fn failed_init_rolls_back_cleanly_and_gc_sweeps_orphaned_ephemeral_dirs() {
     std::fs::create_dir_all(&orphan).expect("mkdir orphan");
     std::fs::write(orphan.join("db.sqlite"), b"orphan").expect("write orphan");
 
+    let ro_snap_dir = repo
+        .join(".git")
+        .join("snapdb")
+        .join("snapshots")
+        .join("eph_snap_readonly");
+    std::fs::create_dir_all(&ro_snap_dir).expect("mkdir ro snap");
+    let ro_file = ro_snap_dir.join("db.sqlite");
+    std::fs::write(&ro_file, b"readonly orphan").expect("write ro");
+    let mut perms = std::fs::metadata(&ro_file).expect("meta").permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ro_file, perms).expect("set readonly");
+
     assert!(run_snapdb(&repo, &["gc", "--json"]).status.success());
-    assert!(!orphan.exists(), "gc must sweep orphaned eph_* dirs");
+    assert!(!orphan.exists(), "gc must sweep orphaned eph_* branch dirs");
+    assert!(
+        !ro_snap_dir.exists(),
+        "gc must sweep read-only orphaned eph_* snapshot dirs"
+    );
 }

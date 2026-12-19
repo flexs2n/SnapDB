@@ -235,4 +235,27 @@ mod tests {
             "safe widenings must not fail: {violations:?}"
         );
     }
+
+    #[test]
+    fn quotes_multi_schema_table_names_per_dialect() {
+        let report = DiffReport {
+            base: "base".to_string(),
+            target: "target".to_string(),
+            schema_changes: vec![SchemaChange::TableAdded {
+                table: "auth.users".to_string(),
+                columns: vec![ColumnIr {
+                    name: "id".to_string(),
+                    sql_type: "INTEGER".to_string(),
+                    nullable: false,
+                    default_expr: None,
+                }],
+                primary_key: vec!["id".to_string()],
+            }],
+            row_summary: Vec::new(),
+        };
+        let pg = format_sql_patch_for_dialect(&report, SqlDialect::Postgres);
+        assert!(pg.contains("CREATE TABLE \"auth\".\"users\""), "got: {pg}");
+        let my = format_sql_patch_for_dialect(&report, SqlDialect::Mysql);
+        assert!(my.contains("CREATE TABLE `auth`.`users`"), "got: {my}");
+    }
 }
