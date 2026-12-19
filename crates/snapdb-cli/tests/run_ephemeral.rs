@@ -54,8 +54,15 @@ fn ephemeral_run_and_auto_rewind_protect_active_branch() {
         .expect("init");
     assert!(init.status.success());
 
+    #[cfg(windows)]
+    let (ok_cmd, fail_cmd) = (["cmd", "/c", "exit 0"], ["cmd", "/c", "exit 1"]);
+    #[cfg(not(windows))]
+    let (ok_cmd, fail_cmd) = (["sh", "-c", "exit 0"], ["sh", "-c", "exit 1"]);
+
+    let mut eph_args = vec!["run", "--ephemeral", "--json", "--"];
+    eph_args.extend_from_slice(&ok_cmd);
     let eph = Command::new(snapdb_bin())
-        .args(["run", "--ephemeral", "--json", "--", "cmd", "/c", "exit 0"])
+        .args(&eph_args)
         .current_dir(&repo)
         .output()
         .expect("ephemeral run");
@@ -67,16 +74,10 @@ fn ephemeral_run_and_auto_rewind_protect_active_branch() {
     let parsed: Value = serde_json::from_slice(&eph.stdout).expect("json");
     assert_eq!(parsed["data"]["ephemeral"], Value::Bool(true));
 
+    let mut rw_args = vec!["run", "--auto-rewind", "--json", "--"];
+    rw_args.extend_from_slice(&fail_cmd);
     let auto_rw = Command::new(snapdb_bin())
-        .args([
-            "run",
-            "--auto-rewind",
-            "--json",
-            "--",
-            "cmd",
-            "/c",
-            "exit 1",
-        ])
+        .args(&rw_args)
         .current_dir(&repo)
         .output()
         .expect("auto rewind run");

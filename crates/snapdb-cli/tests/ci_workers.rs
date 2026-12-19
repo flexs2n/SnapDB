@@ -55,18 +55,16 @@ fn ci_run_mints_isolated_worker_branches_and_cleans_up() {
         .expect("init");
     assert!(init.status.success());
 
+    #[cfg(windows)]
+    let shell_args = ["cmd", "/c", "exit 0"];
+    #[cfg(not(windows))]
+    let shell_args = ["sh", "-c", "exit 0"];
+
+    let mut args = vec!["ci", "run", "--workers", "4", "--json", "--"];
+    args.extend_from_slice(&shell_args);
+
     let ci_out = Command::new(snapdb_bin())
-        .args([
-            "ci",
-            "run",
-            "--workers",
-            "4",
-            "--json",
-            "--",
-            "cmd",
-            "/c",
-            "exit 0",
-        ])
+        .args(&args)
         .current_dir(&repo)
         .output()
         .expect("ci run");
