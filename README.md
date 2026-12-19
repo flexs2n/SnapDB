@@ -14,6 +14,74 @@ SnapDB closes that gap without cloud lock-in, without replacing your database en
 
 ---
 
+## See It in Action
+
+> Reproducible [VHS](https://github.com/charmbracelet/vhs) script: [`docs/demo.tape`](docs/demo.tape) (`vhs docs/demo.tape`).
+
+```console
+$ snapdb init --source dev.db --agent --env-file .env.local
+Initialized SnapDB (sqlite, branch 'main', cow=fallback_copy, worktree=wt_faadaaf727cf)
+
+$ git worktree add ../wt-billing -b feat/billing && cd ../wt-billing
+Preparing worktree (new branch 'feat/billing')
+HEAD is now at ba554cb init
+[snapdb] active DB branch: feat/billing
+
+$ snapdb status --verify
+worktree=wt_0b0c45506bf4 git=feat/billing db=feat/billing engine=sqlite cow=fallback_copy base_stale=false healthy=true
+
+# Dry-run a destructive migration — blocked before touching the branch (exit code 6)
+$ snapdb run --ephemeral --fail-on-destructive -- sh -c 'sqlite3 "$DATABASE_PATH" "DROP TABLE users;"'
+error [DIFF_GUARDRAIL_FAILED]: diff guardrail assertion failed
+  guardrail [fail_on_destructive]: table 'users' was dropped
+hint: Review the diff output and fix or override the destructive change.
+
+# Checkpoint, apply a safe migration, and inspect DDL + sample row deltas
+$ snapdb snapshot pre-migrate
+Snapshot snap_01ma752k2jxgzsztctm0tw24r2 created (label=pre-migrate, bytes=8192)
+
+$ snapdb run -- sh -c 'sqlite3 "$DATABASE_PATH" "ALTER TABLE users ADD COLUMN plan TEXT DEFAULT '\''free'\''; UPDATE users SET plan='\''pro'\'' WHERE id=1;"'
+$ snapdb diff
+Diff: base -> feat/billing
+Schema changes:
+  + column users.plan (TEXT NULL)
+Row summary:
+  users: +0 ~2 -0
+    ~ pk=[1] plan: NULL -> "pro"
+    ~ pk=[2] plan: NULL -> "free"
+
+# Rewind cleanly in one command (while main's DB was never touched)
+$ snapdb rewind pre-migrate
+Rewind complete (op_01ma752kmmsnhvm5ajz28vv681)
+```
+
+<details>
+<summary><strong>Machine-readable <code>--json</code> output (for Claude Code / Cursor / CI)</strong></summary>
+
+```json
+{
+  "schema_version": "1.0",
+  "command": "run",
+  "status": "error",
+  "data": null,
+  "error": {
+    "code": "DIFF_GUARDRAIL_FAILED",
+    "message": "diff guardrail assertion failed",
+    "violations": [
+      {
+        "rule": "fail_on_destructive",
+        "message": "table 'users' was dropped"
+      }
+    ],
+    "remediation": "Review the diff output and fix or override the destructive change."
+  }
+}
+```
+
+</details>
+
+---
+
 ## Key Capabilities
 
 - **Engine-Consistent Branching & OS CoW:** Uses database-native consistency mechanisms (SQLite Online Backup API + `PRAGMA quick_check`, PostgreSQL 15–19 `CREATE DATABASE ... STRATEGY=FILE_COPY` with filesystem-gated `CLONE` & Docker Compose support, DuckDB `CHECKPOINT`, MySQL/MariaDB logical clones) paired with OS block-cloning (`clonefile` on APFS, `FICLONE` on Btrfs/XFS/ZFS, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS Dev Drive, and atomic fallback on `ext4`/NTFS).
