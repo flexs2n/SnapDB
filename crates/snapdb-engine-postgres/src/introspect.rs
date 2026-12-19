@@ -10,9 +10,11 @@ use tokio_postgres::{Client, Row};
 pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError> {
     let table_rows = client
         .query(
-            "SELECT table_name FROM information_schema.tables
-             WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
-             ORDER BY table_name",
+            "SELECT table_schema, table_name FROM information_schema.tables
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+               AND table_schema NOT LIKE 'pg_temp_%'
+               AND table_type = 'BASE TABLE'
+             ORDER BY table_schema, table_name",
             &[],
         )
         .await
@@ -20,16 +22,22 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
 
     let mut tables = BTreeMap::new();
     for row in table_rows {
-        let name: String = row.get(0);
-        let columns = load_columns(client, &name).await?;
-        let primary_key = load_primary_key(client, &name).await?;
-        let indexes = load_indexes(client, &name).await?;
-        let foreign_keys = load_foreign_keys(client, &name).await?;
-        let check_constraints = load_check_constraints(client, &name).await?;
+        let schema: String = row.get(0);
+        let raw_name: String = row.get(1);
+        let key = if schema == "public" {
+            raw_name.clone()
+        } else {
+            format!("{schema}.{raw_name}")
+        };
+        let columns = load_columns(client, &schema, &raw_name).await?;
+        let primary_key = load_primary_key(client, &schema, &raw_name).await?;
+        let indexes = load_indexes(client, &schema, &raw_name).await?;
+        let foreign_keys = load_foreign_keys(client, &schema, &raw_name).await?;
+        let check_constraints = load_check_constraints(client, &schema, &raw_name).await?;
         tables.insert(
-            name.clone(),
+            key.clone(),
             TableIr {
-                name,
+                name: key,
                 columns,
                 primary_key,
                 indexes,
@@ -50,7 +58,7 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
 }
 
 pub async fn estimate_row_count(client: &Client, table: &str) -> Result<usize, EngineError> {
-    let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(table));
+    let sql = format!("SELECT COUNT(*) FROM {}", quote_qualified_ident(table));
     let row = client
         .query_one(&sql, &[])
         .await
@@ -113,7 +121,7 @@ pub async fn fetch_pk_chunk(
 
     let sql = format!(
         "SELECT {col_list} FROM {}{where_clause} ORDER BY {order_by} LIMIT $1",
-        quote_ident(&table.name)
+        quote_qualified_ident(&table.name)
     );
 
     let limit_i64 = limit as i64;
@@ -228,15 +236,25 @@ fn pg_literal(val: &CanonicalValue, table: &TableIr, pk_col: &str) -> String {
 async fn load_views(client: &Client) -> Result<BTreeMap<String, ViewIr>, EngineError> {
     let rows = client
         .query(
-            "SELECT viewname, COALESCE(definition, '') FROM pg_views WHERE schemaname = current_schema() ORDER BY viewname",
+            "SELECT schemaname, viewname, COALESCE(definition, '')
+             FROM pg_views
+             WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+               AND schemaname NOT LIKE 'pg_temp_%'
+             ORDER BY schemaname, viewname",
             &[],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
     let mut views = BTreeMap::new();
     for row in rows {
-        let name: String = row.get(0);
-        let definition: String = row.get(1);
+        let schema: String = row.get(0);
+        let raw_name: String = row.get(1);
+        let definition: String = row.get(2);
+        let name = if schema == "public" {
+            raw_name
+        } else {
+            format!("{schema}.{raw_name}")
+        };
         views.insert(name.clone(), ViewIr { name, definition });
     }
     Ok(views)
@@ -245,21 +263,32 @@ async fn load_views(client: &Client) -> Result<BTreeMap<String, ViewIr>, EngineE
 async fn load_triggers(client: &Client) -> Result<BTreeMap<String, TriggerIr>, EngineError> {
     let rows = client
         .query(
-            "SELECT t.tgname, c.relname, pg_get_triggerdef(t.oid)
+            "SELECT n.nspname, t.tgname, c.relname, pg_get_triggerdef(t.oid)
              FROM pg_trigger t
              JOIN pg_class c ON c.oid = t.tgrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = current_schema() AND NOT t.tgisinternal
-             ORDER BY t.tgname",
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_temp_%'
+               AND NOT t.tgisinternal
+             ORDER BY n.nspname, t.tgname",
             &[],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
     let mut triggers = BTreeMap::new();
     for row in rows {
-        let name: String = row.get(0);
-        let table: String = row.get(1);
-        let definition: String = row.get(2);
+        let schema: String = row.get(0);
+        let raw_name: String = row.get(1);
+        let raw_table: String = row.get(2);
+        let definition: String = row.get(3);
+        let (name, table) = if schema == "public" {
+            (raw_name, raw_table)
+        } else {
+            (
+                format!("{schema}.{raw_name}"),
+                format!("{schema}.{raw_table}"),
+            )
+        };
         triggers.insert(
             name.clone(),
             TriggerIr {
@@ -272,7 +301,11 @@ async fn load_triggers(client: &Client) -> Result<BTreeMap<String, TriggerIr>, E
     Ok(triggers)
 }
 
-async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, EngineError> {
+async fn load_columns(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<ColumnIr>, EngineError> {
     let rows = client
         .query(
             "SELECT
@@ -284,12 +317,12 @@ async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, Eng
              JOIN pg_class c ON c.oid = a.attrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
              LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-             WHERE n.nspname = current_schema()
-               AND c.relname = $1
+             WHERE n.nspname = $1
+               AND c.relname = $2
                AND a.attnum > 0
                AND NOT a.attisdropped
              ORDER BY a.attnum",
-            &[&table],
+            &[&schema, &table],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -311,7 +344,11 @@ async fn load_columns(client: &Client, table: &str) -> Result<Vec<ColumnIr>, Eng
         .collect())
 }
 
-async fn load_primary_key(client: &Client, table: &str) -> Result<Vec<String>, EngineError> {
+async fn load_primary_key(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, EngineError> {
     let rows = client
         .query(
             "SELECT a.attname
@@ -319,9 +356,9 @@ async fn load_primary_key(client: &Client, table: &str) -> Result<Vec<String>, E
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
              JOIN pg_class c ON c.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = current_schema() AND c.relname = $1 AND i.indisprimary
+             WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
              ORDER BY array_position(i.indkey, a.attnum)",
-            &[&table],
+            &[&schema, &table],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -331,6 +368,7 @@ async fn load_primary_key(client: &Client, table: &str) -> Result<Vec<String>, E
 
 async fn load_indexes(
     client: &Client,
+    schema: &str,
     table: &str,
 ) -> Result<BTreeMap<String, IndexIr>, EngineError> {
     let rows = client
@@ -341,9 +379,9 @@ async fn load_indexes(
              JOIN pg_namespace n ON n.oid = tc.relnamespace
              JOIN pg_class ic ON ic.oid = i.indexrelid
              JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = ANY(i.indkey)
-             WHERE n.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary
+             WHERE n.nspname = $1 AND tc.relname = $2 AND NOT i.indisprimary
              ORDER BY ic.relname, array_position(i.indkey, a.attnum)",
-            &[&table],
+            &[&schema, &table],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -367,7 +405,11 @@ async fn load_indexes(
     Ok(indexes)
 }
 
-async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKeyIr>, EngineError> {
+async fn load_foreign_keys(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<ForeignKeyIr>, EngineError> {
     let rows = client
         .query(
             "SELECT
@@ -386,10 +428,10 @@ async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKe
              JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = lk.attnum
              JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = rk.attnum
              WHERE con.contype = 'f'
-               AND n.nspname = current_schema()
-               AND tbl.relname = $1
+               AND n.nspname = $1
+               AND tbl.relname = $2
              ORDER BY con.conname, lk.ord",
-            &[&table],
+            &[&schema, &table],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -416,7 +458,11 @@ async fn load_foreign_keys(client: &Client, table: &str) -> Result<Vec<ForeignKe
     Ok(grouped.into_values().collect())
 }
 
-async fn load_check_constraints(client: &Client, table: &str) -> Result<Vec<String>, EngineError> {
+async fn load_check_constraints(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, EngineError> {
     let rows = client
         .query(
             "SELECT pg_get_constraintdef(con.oid)
@@ -424,14 +470,22 @@ async fn load_check_constraints(client: &Client, table: &str) -> Result<Vec<Stri
              JOIN pg_class tbl ON tbl.oid = con.conrelid
              JOIN pg_namespace n ON n.oid = tbl.relnamespace
              WHERE con.contype = 'c'
-               AND n.nspname = current_schema()
-               AND tbl.relname = $1
+               AND n.nspname = $1
+               AND tbl.relname = $2
              ORDER BY con.conname",
-            &[&table],
+            &[&schema, &table],
         )
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+fn quote_qualified_ident(name: &str) -> String {
+    if let Some((schema, table)) = name.split_once('.') {
+        format!("{}.{}", quote_ident(schema), quote_ident(table))
+    } else {
+        quote_ident(name)
+    }
 }
 
 fn decode_pg_fk_action(code: &str) -> Option<String> {

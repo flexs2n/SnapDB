@@ -27,7 +27,8 @@ use crate::git::{
     install_post_checkout_hook, is_post_checkout_hook_installed, list_active_worktrees,
     list_local_git_branches, resolve_git_context, uninstall_post_checkout_hook,
 };
-use crate::guard::CredentialGuard;
+use crate::guard::{CredentialGuard, ScopeGuard};
+use crate::lock::RepoLock;
 use crate::orm::{DetectedOrm, detect_orms, discover_orm_database_source};
 use crate::pointers::{
     ActivePointer, scaffold_agent_instructions, write_active_pointer, write_worktree_env_files,
@@ -221,7 +222,19 @@ impl SnapDb {
                 "snapdb is already initialized in this repository; run 'snapdb status' or 'snapdb refresh-base'".to_string(),
             ));
         }
+        let dir_existed = git.snapdb_dir.exists();
         fs::create_dir_all(&git.snapdb_dir)?;
+        let cleanup_dir = git.snapdb_dir.clone();
+        let init_guard = ScopeGuard::new(move || {
+            if !dir_existed {
+                let _ = fs::remove_dir_all(&cleanup_dir);
+            } else {
+                let _ = fs::remove_file(cleanup_dir.join("config.toml"));
+                let _ = fs::remove_file(cleanup_dir.join("meta.db"));
+                let _ = fs::remove_file(cleanup_dir.join("meta.db-wal"));
+                let _ = fs::remove_file(cleanup_dir.join("meta.db-shm"));
+            }
+        });
 
         let (engine_name, source_ref, env_var_name, env_url_scheme) =
             resolve_init_source(&git.worktree_root, opts.engine, opts.source_ref)?;
@@ -334,6 +347,8 @@ impl SnapDb {
         } else {
             None
         };
+
+        init_guard.dismiss();
 
         Ok(InitResult {
             worktree_id: git.worktree_id,
@@ -464,6 +479,7 @@ impl SnapDb {
         switch_to: bool,
         origin: &str,
     ) -> Result<BranchRecord, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let normalized = validate_branch_name(name)?;
         if self.catalog.get_branch_by_name(&normalized)?.is_some() {
@@ -564,6 +580,7 @@ impl SnapDb {
         label: Option<String>,
         kind: &str,
     ) -> Result<SnapshotRecord, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let branch = self.active_branch()?;
         self.capture_snapshot_from(&branch.storage_ref, Some(&branch.branch_id), label, kind)
@@ -656,6 +673,7 @@ impl SnapDb {
         target_label: Option<&str>,
         force: bool,
     ) -> Result<String, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         let branch = self.active_branch()?;
         let snap = match target_label {
             Some(lbl) => self
@@ -738,6 +756,7 @@ impl SnapDb {
         source_branch_name: Option<&str>,
         force: bool,
     ) -> Result<PromoteResult, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let source_branch = match source_branch_name {
             Some(name) => {
@@ -1035,6 +1054,7 @@ impl SnapDb {
     }
 
     pub async fn recover(&self) -> Result<Vec<String>, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         recover_incomplete_ops(&self.catalog, self.engine.as_ref()).await
     }
 
@@ -1247,6 +1267,7 @@ impl SnapDb {
     }
 
     pub async fn delete_branch(&self, name: &str, force: bool) -> Result<BranchRecord, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let normalized = validate_branch_name(name)?;
         let branch = self
@@ -1292,6 +1313,7 @@ impl SnapDb {
     }
 
     pub async fn delete_snapshot(&self, key: &str) -> Result<SnapshotRecord, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let active_branch_id = self.active_branch().ok().map(|b| b.branch_id);
         let snap = match active_branch_id.as_deref() {
@@ -1336,6 +1358,7 @@ impl SnapDb {
     }
 
     pub async fn prune(&self, include_manual: bool) -> Result<PruneReport, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let live_paths: HashSet<String> = list_active_worktrees(&self.git.worktree_root)?
             .into_iter()
@@ -1389,6 +1412,7 @@ impl SnapDb {
     }
 
     pub async fn gc(&self) -> Result<PruneReport, CoreError> {
+        let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let parent_snap_ids: HashSet<String> = self
             .catalog
@@ -1421,6 +1445,9 @@ impl SnapDb {
         if recovery_dir.exists() {
             let _ = fs::remove_dir_all(&recovery_dir);
         }
+
+        sweep_ephemeral_dirs(&self.git.snapdb_dir.join("branches"));
+        sweep_ephemeral_dirs(&self.git.snapdb_dir.join("snapshots"));
 
         self.catalog.vacuum()?;
         Ok(PruneReport {
@@ -1524,10 +1551,17 @@ impl SnapDb {
         let wt = self
             .catalog
             .get_worktree(&self.git.worktree_id)?
-            .ok_or_else(|| CoreError::NotFound(self.git.worktree_id.clone()))?;
-        let branch_id = wt
-            .active_branch_id
-            .ok_or_else(|| CoreError::NotFound("active branch".to_string()))?;
+            .ok_or_else(|| {
+                CoreError::Usage(
+                    "this worktree is not bound to a DB branch yet; run 'snapdb switch <branch>' or 'snapdb branch <name>'"
+                        .to_string(),
+                )
+            })?;
+        let branch_id = wt.active_branch_id.ok_or_else(|| {
+            CoreError::Usage(
+                "this worktree has no active DB branch; run 'snapdb switch <branch>'".to_string(),
+            )
+        })?;
         self.catalog
             .get_branch_by_id(&branch_id)?
             .ok_or(CoreError::NotFound(branch_id))
@@ -1838,20 +1872,61 @@ fn resolve_runtime_pg_dsn(config: &RepoConfig, git: &GitContext) -> Option<Crede
     None
 }
 
+fn sweep_ephemeral_dirs(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if (name.starts_with("eph_") || name.starts_with("ci_w") || name.starts_with("guard_"))
+            && entry.path().is_dir()
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn read_dotenv_var(path: &Path, key: &str) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
+    let mut matched: Option<String> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=')
+        let without_export = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some((k, raw_val)) = without_export.split_once('=')
             && k.trim() == key
         {
-            return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            matched = Some(parse_dotenv_value(raw_val));
         }
     }
-    None
+    matched
+}
+
+fn parse_dotenv_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    let before_comment = trimmed
+        .split_once(" #")
+        .or_else(|| trimmed.split_once("\t#"))
+        .map(|(v, _)| v)
+        .unwrap_or(trimmed);
+    before_comment.trim().to_string()
 }
 
 fn infer_engine_from_source(source: &str) -> String {

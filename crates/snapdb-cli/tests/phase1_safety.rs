@@ -285,3 +285,60 @@ fn double_init_fails_cleanly_without_corrupting_catalog() {
     let status = run_snapdb(&repo, &["status", "--verify", "--json"]);
     assert!(status.status.success());
 }
+
+#[test]
+fn failed_init_rolls_back_cleanly_and_gc_sweeps_orphaned_ephemeral_dirs() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@snapdb.local"]);
+    run_git(&repo, &["config", "user.name", "SnapDB Test"]);
+    std::fs::write(repo.join("README.md"), "rollback test\n").expect("write");
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let failed = run_snapdb(
+        &repo,
+        &["init", "--source", "missing.sqlite", "--no-hook", "--json"],
+    );
+    assert!(!failed.status.success());
+    assert!(
+        !repo.join(".git").join("snapdb").exists(),
+        "failed init must clean up .git/snapdb"
+    );
+
+    let src_db = repo.join("valid.sqlite");
+    {
+        let conn = Connection::open(&src_db).expect("open");
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .expect("seed");
+    }
+
+    let retry = run_snapdb(
+        &repo,
+        &[
+            "init",
+            "--source",
+            &src_db.to_string_lossy(),
+            "--no-hook",
+            "--json",
+        ],
+    );
+    assert!(
+        retry.status.success(),
+        "retry init failed: {}",
+        String::from_utf8_lossy(&retry.stdout)
+    );
+
+    let orphan = repo
+        .join(".git")
+        .join("snapdb")
+        .join("branches")
+        .join("eph_br_leaked");
+    std::fs::create_dir_all(&orphan).expect("mkdir orphan");
+    std::fs::write(orphan.join("db.sqlite"), b"orphan").expect("write orphan");
+
+    assert!(run_snapdb(&repo, &["gc", "--json"]).status.success());
+    assert!(!orphan.exists(), "gc must sweep orphaned eph_* dirs");
+}

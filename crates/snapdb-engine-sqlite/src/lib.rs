@@ -190,11 +190,14 @@ impl DatabaseEngine for SqliteEngine {
     }
 }
 
+static SNAPSHOT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn create_snapshot_blocking(src: &Path, dst: &Path) -> Result<SnapshotReceipt, EngineError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_dst = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dst = dst.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp_dst);
     let _ = handles::remove_sidecars(&tmp_dst);
 

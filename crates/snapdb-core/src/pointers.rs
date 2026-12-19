@@ -110,7 +110,12 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", process::id()));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "snapdb".to_string());
+    let nonce = ulid::Ulid::new().to_string().to_lowercase();
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{nonce}", process::id()));
     {
         let mut file = OpenOptions::new()
             .write(true)

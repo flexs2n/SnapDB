@@ -4,6 +4,7 @@ pub mod error;
 pub mod events;
 pub mod git;
 pub mod guard;
+pub mod lock;
 pub mod ops;
 pub mod orm;
 pub mod pointers;
