@@ -238,9 +238,12 @@ enum Commands {
     #[command(about = "Recover from an interrupted rewind operation recorded in the journal")]
     Recover,
     #[command(
-        about = "Remove stale worktrees and orphaned DB branches whose Git branch was deleted"
+        about = "Remove stale worktrees and orphaned Git-created DB branches (pass --all to also prune unbound manual/imported branches)"
     )]
-    Prune,
+    Prune {
+        #[arg(long, help = "Also prune unbound manual and imported DB branches")]
+        all: bool,
+    },
     #[command(about = "Garbage-collect expired auto-snapshots and compact catalog metadata")]
     Gc,
     #[command(about = "Install or uninstall the Git post-checkout auto-branching hook")]
@@ -358,6 +361,7 @@ enum InternalHookKind {
 #[derive(Clone, Copy, ValueEnum)]
 enum EnvFormat {
     Sh,
+    Powershell,
     Dotenv,
     Json,
 }
@@ -526,7 +530,7 @@ async fn dispatch(
         }
         Commands::List => {
             let snapdb = SnapDb::open(cwd)?;
-            let branches = snapdb.list()?;
+            let branches = snapdb.list().await?;
             if as_json {
                 print_json_ok("list", &branches);
             } else {
@@ -593,7 +597,14 @@ async fn dispatch(
                 print_json_ok("env", &json!({ "key": key, "value": value }));
             } else {
                 match format {
-                    EnvFormat::Sh => println!("export {key}='{value}'"),
+                    EnvFormat::Sh => {
+                        let escaped = value.replace('\'', "'\\''");
+                        println!("export {key}='{escaped}'");
+                    }
+                    EnvFormat::Powershell => {
+                        let escaped = value.replace('\'', "''");
+                        println!("$env:{key} = '{escaped}'");
+                    }
                     EnvFormat::Dotenv => println!("{key}={value}"),
                     EnvFormat::Json => {}
                 }
@@ -781,9 +792,9 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
-        Commands::Prune => {
+        Commands::Prune { all } => {
             let snapdb = SnapDb::open(cwd)?;
-            let report = snapdb.prune().await?;
+            let report = snapdb.prune(all).await?;
             if as_json {
                 print_json_ok("prune", &report);
             } else {
@@ -1048,7 +1059,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::RefreshBase { .. } => "refresh-base",
         Commands::Promote { .. } => "promote",
         Commands::Recover => "recover",
-        Commands::Prune => "prune",
+        Commands::Prune { .. } => "prune",
         Commands::Gc => "gc",
         Commands::Hook { .. } => "hook",
         Commands::Doctor { .. } => "doctor",

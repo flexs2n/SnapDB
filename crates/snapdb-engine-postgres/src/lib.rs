@@ -291,6 +291,13 @@ impl DatabaseEngine for PostgresEngine {
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
+    async fn storage_size_bytes(&self, target_ref: &str) -> u64 {
+        let Ok(admin) = self.connect_admin().await else {
+            return 0;
+        };
+        query_database_size(&admin, target_ref).await.unwrap_or(0)
+    }
+
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError> {
         let client = self.connect_database(target_ref).await?;
         introspect::introspect_schema(&client).await

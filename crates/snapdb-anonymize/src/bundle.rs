@@ -68,6 +68,11 @@ pub fn unpack_and_verify_snap(
         let path = entry.path()?.to_string_lossy().into_owned();
         match path.as_str() {
             "manifest.json" => {
+                if !entry.header().entry_type().is_file() {
+                    return Err(AnonymizeError::Archive(
+                        "manifest.json in .snap archive must be a regular file".into(),
+                    ));
+                }
                 let mut buf = Vec::new();
                 entry.read_to_end(&mut buf)?;
                 let parsed: BundleManifest = serde_json::from_slice(&buf)
@@ -75,6 +80,11 @@ pub fn unpack_and_verify_snap(
                 manifest = Some(parsed);
             }
             "db.sqlite" => {
+                if !entry.header().entry_type().is_file() {
+                    return Err(AnonymizeError::Archive(
+                        "db.sqlite in .snap archive must be a regular file".into(),
+                    ));
+                }
                 entry.unpack(dest_db_path)?;
                 extracted_db = true;
             }

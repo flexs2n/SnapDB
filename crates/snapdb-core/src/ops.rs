@@ -292,6 +292,7 @@ impl SnapDb {
             storage_ref: branch_receipt.storage_ref.clone(),
             cow_method: branch_receipt.cow_method.clone(),
             is_protected: true,
+            origin: "git_auto".to_string(),
             created_at: now_epoch_ms(),
         };
         catalog.insert_branch(&branch_rec)?;
@@ -390,30 +391,30 @@ impl SnapDb {
         })
     }
 
-    pub fn list(&self) -> Result<Vec<BranchSummary>, CoreError> {
+    pub async fn list(&self) -> Result<Vec<BranchSummary>, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let branches = self.catalog.list_branches()?;
         let worktrees = self.catalog.list_worktrees()?;
-        Ok(branches
-            .into_iter()
-            .map(|b| {
-                let active_worktrees = worktrees
-                    .iter()
-                    .filter(|w| w.active_branch_id.as_deref() == Some(b.branch_id.as_str()))
-                    .map(|w| w.worktree_id.clone())
-                    .collect();
-                BranchSummary {
-                    branch_id: b.branch_id,
-                    name: b.name,
-                    engine: b.engine,
-                    cow_method: b.cow_method,
-                    size_bytes: fs::metadata(&b.storage_ref).map(|m| m.len()).unwrap_or(0),
-                    storage_ref: b.storage_ref,
-                    active_worktrees,
-                    is_protected: b.is_protected,
-                }
-            })
-            .collect())
+        let mut summaries = Vec::with_capacity(branches.len());
+        for b in branches {
+            let active_worktrees = worktrees
+                .iter()
+                .filter(|w| w.active_branch_id.as_deref() == Some(b.branch_id.as_str()))
+                .map(|w| w.worktree_id.clone())
+                .collect();
+            let size_bytes = self.engine.storage_size_bytes(&b.storage_ref).await;
+            summaries.push(BranchSummary {
+                branch_id: b.branch_id,
+                name: b.name,
+                engine: b.engine,
+                cow_method: b.cow_method,
+                size_bytes,
+                storage_ref: b.storage_ref,
+                active_worktrees,
+                is_protected: b.is_protected,
+            });
+        }
+        Ok(summaries)
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<LogEntry>, CoreError> {
@@ -451,6 +452,17 @@ impl SnapDb {
         name: &str,
         source: BranchSource,
         switch_to: bool,
+    ) -> Result<BranchRecord, CoreError> {
+        self.create_branch_with_origin(name, source, switch_to, "manual")
+            .await
+    }
+
+    async fn create_branch_with_origin(
+        &self,
+        name: &str,
+        source: BranchSource,
+        switch_to: bool,
+        origin: &str,
     ) -> Result<BranchRecord, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let normalized = validate_branch_name(name)?;
@@ -526,6 +538,7 @@ impl SnapDb {
             storage_ref: receipt.storage_ref,
             cow_method: receipt.cow_method,
             is_protected: false,
+            origin: origin.to_string(),
             created_at: now_epoch_ms(),
         };
         self.catalog.insert_branch(&record)?;
@@ -863,10 +876,11 @@ impl SnapDb {
                 "manual",
             )
             .await?;
-        self.create_branch(
+        self.create_branch_with_origin(
             branch_name,
             BranchSource::SnapshotOrBranch(snap.snapshot_id),
             true,
+            "imported",
         )
         .await
     }
@@ -1219,7 +1233,7 @@ impl SnapDb {
         }
 
         let branch = self
-            .create_branch(&target_name, BranchSource::DefaultBase, true)
+            .create_branch_with_origin(&target_name, BranchSource::DefaultBase, true, "git_auto")
             .await?;
         Ok(Some(branch))
     }
@@ -1321,7 +1335,7 @@ impl SnapDb {
         Ok(snap)
     }
 
-    pub async fn prune(&self) -> Result<PruneReport, CoreError> {
+    pub async fn prune(&self, include_manual: bool) -> Result<PruneReport, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let live_paths: HashSet<String> = list_active_worktrees(&self.git.worktree_root)?
             .into_iter()
@@ -1350,6 +1364,7 @@ impl SnapDb {
             if br.is_protected
                 || bound_branch_ids.contains(&br.branch_id)
                 || live_git_branches.contains(&br.name)
+                || (!include_manual && br.origin != "git_auto")
             {
                 continue;
             }
@@ -1416,7 +1431,7 @@ impl SnapDb {
     }
 
     pub async fn prune_and_gc(&self) -> Result<PruneReport, CoreError> {
-        let mut pruned = self.prune().await?;
+        let mut pruned = self.prune(false).await?;
         let gc_res = self.gc().await?;
         pruned.removed_snapshots = gc_res.removed_snapshots;
         Ok(pruned)
@@ -1549,7 +1564,7 @@ impl SnapDb {
         storage_ref: &str,
     ) -> Result<SchemaIr, CoreError> {
         if let Some(sid) = snapshot_id
-            && let Some((_, cached_json)) = self.catalog.get_schema_cache(sid)?
+            && let Some((_, cached_json)) = self.catalog.get_snapshot_schema_cache(sid)?
             && let Ok(parsed) = serde_json::from_str::<SchemaIr>(&cached_json)
         {
             return Ok(parsed);
@@ -1560,7 +1575,7 @@ impl SnapDb {
         {
             let _ = self
                 .catalog
-                .save_schema_cache(sid, &schema.blake3_hex(), &json_str);
+                .save_snapshot_schema_cache(sid, &schema.blake3_hex(), &json_str);
         }
         Ok(schema)
     }

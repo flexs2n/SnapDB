@@ -193,7 +193,7 @@ pub async fn run_tui(snapdb: &SnapDb) -> Result<(), CoreError> {
 
 async fn load_state(snapdb: &SnapDb) -> Result<AppState, CoreError> {
     let status = snapdb.status(false).await?;
-    let branches = snapdb.list()?;
+    let branches = snapdb.list().await?;
     let snapshots = snapdb.log(50)?;
     let diff_text = match snapdb
         .diff(

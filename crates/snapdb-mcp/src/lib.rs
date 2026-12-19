@@ -101,7 +101,7 @@ async fn handle_tool_call(repo_path: &Path, id: Value, params: Value) -> JsonRpc
                 .and_then(|r| to_value_result(&r))
         }
         "snapdb_branch_list" => {
-            let branches = snapdb.list();
+            let branches = snapdb.list().await;
             let snapshots = snapdb.log(50);
             match (branches, snapshots) {
                 (Ok(mut b), Ok(s)) => {

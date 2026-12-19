@@ -138,20 +138,36 @@ fn apply_policy(conn: &Connection, policy: &AnonymizePolicy) -> Result<(), Anony
     let generated_salt = generate_random_salt();
     let salt = policy.salt.as_deref().unwrap_or(&generated_salt);
 
-    for (table, table_policy) in &policy.tables {
-        if table_policy.drop {
-            let sql = format!("DROP TABLE IF EXISTS {}", scanner::quote_ident(table));
-            conn.execute_batch(&sql)
-                .map_err(|e| AnonymizeError::Database(e.to_string()))?;
-            continue;
-        }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| AnonymizeError::Database(e.to_string()))?;
 
-        for (col, rule) in &table_policy.columns {
-            apply_column_rule(conn, table, col, *rule, salt)?;
+    let result: Result<(), AnonymizeError> = (|| {
+        for (table, table_policy) in &policy.tables {
+            if table_policy.drop {
+                let sql = format!("DROP TABLE IF EXISTS {}", scanner::quote_ident(table));
+                conn.execute_batch(&sql)
+                    .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+                continue;
+            }
+
+            for (col, rule) in &table_policy.columns {
+                apply_column_rule(conn, table, col, *rule, salt)?;
+            }
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| AnonymizeError::Database(e.to_string()))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
         }
     }
-
-    Ok(())
 }
 
 fn apply_column_rule(

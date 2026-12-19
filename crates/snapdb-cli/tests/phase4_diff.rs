@@ -81,6 +81,19 @@ fn collate_nocase_text_pk_diff_has_no_phantom_deletes_and_detects_dropped_trigge
 
     let diff_out = run_snapdb(&repo, &["diff", "--json"]);
     assert!(diff_out.status.success());
+
+    let meta_conn =
+        Connection::open(repo.join(".git").join("snapdb").join("meta.db")).expect("meta");
+    let cached_count: i64 = meta_conn
+        .query_row("SELECT COUNT(*) FROM snapshot_schema_cache", [], |r| {
+            r.get(0)
+        })
+        .expect("count cache");
+    assert!(
+        cached_count > 0,
+        "snapshot_schema_cache must be populated after diff"
+    );
+
     let parsed: Value = serde_json::from_slice(&diff_out.stdout).expect("json");
 
     let row_summary = parsed["data"]["row_summary"].as_array().expect("rows");

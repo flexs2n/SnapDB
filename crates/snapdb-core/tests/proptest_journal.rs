@@ -43,6 +43,7 @@ proptest! {
                     storage_ref: branch_path.to_string_lossy().into_owned(),
                     cow_method: "fallback_copy".to_string(),
                     is_protected: true,
+                    origin: "git_auto".to_string(),
                     created_at: now_epoch_ms(),
                 })
                 .expect("insert branch");

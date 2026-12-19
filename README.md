@@ -128,12 +128,12 @@ Exposed read-only MCP resources: `snapdb://active`, `snapdb://schema/current`, `
 | `snapdb diff [base] [target]` | DDL + bounded keyset PK row diff (`--json`, `--markdown`, `--sql`, `--fail-on-destructive`) |
 | `snapdb snapshot [label]` / `snapdb snapshot delete <id>` / `snapdb rewind [label] [--force]` | Capture/delete checkpoints and perform controlled crash-safe rollback |
 | `snapdb reset [--force]` / `snapdb refresh-base` / `snapdb promote` | Reset branch, refresh stale base, or promote branch to `main` |
-| `snapdb prune` / `snapdb gc` / `snapdb recover` | Prune stale worktrees & deleted Git branches / GC expired auto-snapshots / recover interrupted ops |
+| `snapdb prune [--all]` / `snapdb gc` / `snapdb recover` | Prune stale worktrees & deleted Git branches / GC expired auto-snapshots / recover interrupted ops |
 | `snapdb export --output <file.snap> --policy <yaml>` / `snapdb import <file.snap>` | Export/import anonymized, `BLAKE3`-verified `.snap` bundles |
 | `snapdb proxy [--port 54320] [--upstream 127.0.0.1:5432]` | Opt-in loopback TCP router with Postgres `StartupMessage` rewriting |
 | `snapdb ci run --workers <n> -- <cmd>` | Mint isolated ephemeral DB branches per parallel CI worker |
 | `snapdb ui` | Interactive `ratatui` branch, snapshot, and diff viewer |
-| `snapdb doctor [--fix]` / `snapdb prune` / `snapdb gc` | Self-healing diagnostics and orphan/snapshot garbage collection |
+| `snapdb doctor [--fix]` | Self-healing repository, CoW, hook, and active DB diagnostics |
 | `snapdb completions <bash\|zsh\|fish\|powershell>` | Generate shell completion scripts |
 
 ### Deterministic Exit Codes

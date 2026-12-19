@@ -119,6 +119,14 @@ impl MysqlEngine {
         let dump_stdout = dump_child.stdout.take().ok_or_else(|| {
             EngineError::Backend("failed to capture mysqldump stdout".to_string())
         })?;
+        let dump_stderr = dump_child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = dump_stderr {
+                let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            }
+            buf
+        });
 
         let mut restore = self.mysql_cmd(Some(target_db));
         restore
@@ -130,10 +138,13 @@ impl MysqlEngine {
             .map_err(|e| EngineError::Backend(format!("failed to spawn mysql restore: {e}")))?;
 
         let restore_out = restore_child.wait_with_output()?;
-        let dump_out = dump_child.wait_with_output()?;
-        if !dump_out.status.success() {
+        let dump_status = dump_child.wait()?;
+        let dump_stderr_bytes = stderr_thread.join().unwrap_or_default();
+        if !dump_status.success() {
             return Err(EngineError::Backend(
-                String::from_utf8_lossy(&dump_out.stderr).trim().to_string(),
+                String::from_utf8_lossy(&dump_stderr_bytes)
+                    .trim()
+                    .to_string(),
             ));
         }
         if !restore_out.status.success() {
@@ -346,6 +357,14 @@ impl DatabaseEngine for MysqlEngine {
         .map_err(|e| EngineError::Backend(e.to_string()))?
     }
 
+    async fn storage_size_bytes(&self, target_ref: &str) -> u64 {
+        let this = self.clone();
+        let target = target_ref.to_string();
+        tokio::task::spawn_blocking(move || this.database_size_blocking(&target))
+            .await
+            .unwrap_or(0)
+    }
+
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError> {
         let this = self.clone();
         let db = target_ref.to_string();
@@ -508,7 +527,7 @@ fn mysql_pk_order_expr(table: &TableIr, pk_col: &str) -> String {
             u.contains("CHAR") || u.contains("TEXT")
         });
     if is_text {
-        format!("BINARY {}", quote_ident(pk_col))
+        format!("CAST({} AS BINARY)", quote_ident(pk_col))
     } else {
         quote_ident(pk_col)
     }
@@ -521,7 +540,7 @@ fn mysql_literal(val: &CanonicalValue) -> String {
         CanonicalValue::Int(i) => i.to_string(),
         CanonicalValue::Text(s) => {
             let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-            format!("BINARY '{escaped}'")
+            format!("CAST('{escaped}' AS BINARY)")
         }
         CanonicalValue::Bytes(b) => {
             let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();

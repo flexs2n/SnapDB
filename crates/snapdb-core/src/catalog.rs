@@ -7,7 +7,7 @@ use snapdb_cow::{CloneMethod, FsCapability};
 
 use crate::CoreError;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeRecord {
@@ -27,7 +27,13 @@ pub struct BranchRecord {
     pub storage_ref: String,
     pub cow_method: String,
     pub is_protected: bool,
+    #[serde(default = "default_branch_origin")]
+    pub origin: String,
     pub created_at: i64,
+}
+
+fn default_branch_origin() -> String {
+    "git_auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,9 +97,10 @@ impl Catalog {
             return Ok(());
         }
 
-        self.conn
-            .execute_batch(
-                "BEGIN IMMEDIATE;
+        if current < 1 {
+            self.conn
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS branches (
                     branch_id         TEXT PRIMARY KEY,
                     name              TEXT NOT NULL UNIQUE,
@@ -102,6 +109,7 @@ impl Catalog {
                     storage_ref       TEXT NOT NULL,
                     cow_method        TEXT NOT NULL,
                     is_protected      INTEGER NOT NULL DEFAULT 0,
+                    origin            TEXT NOT NULL DEFAULT 'git_auto',
                     created_at        INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS worktrees (
@@ -148,13 +156,35 @@ impl Catalog {
                     schema_ir_json    TEXT NOT NULL,
                     captured_at       INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS snapshot_schema_cache (
+                    snapshot_id       TEXT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    schema_blake3     TEXT NOT NULL,
+                    schema_ir_json    TEXT NOT NULL,
+                    captured_at       INTEGER NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_snapshots_branch_time ON snapshots(branch_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_op_journal_active ON op_journal(status)
                     WHERE status IN ('STARTED', 'PRESERVING', 'SWAPPING', 'VERIFYING');
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
                 COMMIT;",
-            )
-            .map_err(|e| CoreError::Catalog(e.to_string()))?;
+                )
+                .map_err(|e| CoreError::Catalog(e.to_string()))?;
+        } else if current < 2 {
+            self.conn
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                ALTER TABLE branches ADD COLUMN origin TEXT NOT NULL DEFAULT 'git_auto';
+                CREATE TABLE IF NOT EXISTS snapshot_schema_cache (
+                    snapshot_id       TEXT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    schema_blake3     TEXT NOT NULL,
+                    schema_ir_json    TEXT NOT NULL,
+                    captured_at       INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;
+                COMMIT;",
+                )
+                .map_err(|e| CoreError::Catalog(e.to_string()))?;
+        }
 
         Ok(())
     }
@@ -238,8 +268,8 @@ impl Catalog {
     pub fn insert_branch(&self, rec: &BranchRecord) -> Result<(), CoreError> {
         self.conn
             .execute(
-                "INSERT INTO branches (branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO branches (branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, origin, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     rec.branch_id,
                     rec.name,
@@ -248,6 +278,7 @@ impl Catalog {
                     rec.storage_ref,
                     rec.cow_method,
                     i32::from(rec.is_protected),
+                    rec.origin,
                     rec.created_at
                 ],
             )
@@ -258,7 +289,7 @@ impl Catalog {
     pub fn get_branch_by_name(&self, name: &str) -> Result<Option<BranchRecord>, CoreError> {
         self.conn
             .query_row(
-                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, created_at
+                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, origin, created_at
                  FROM branches WHERE name = ?1",
                 params![name],
                 map_branch_row,
@@ -270,7 +301,7 @@ impl Catalog {
     pub fn get_branch_by_id(&self, branch_id: &str) -> Result<Option<BranchRecord>, CoreError> {
         self.conn
             .query_row(
-                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, created_at
+                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, origin, created_at
                  FROM branches WHERE branch_id = ?1",
                 params![branch_id],
                 map_branch_row,
@@ -283,7 +314,7 @@ impl Catalog {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, created_at
+                "SELECT branch_id, name, engine, parent_snapshot, storage_ref, cow_method, is_protected, origin, created_at
                  FROM branches ORDER BY created_at ASC",
             )
             .map_err(|e| CoreError::Catalog(e.to_string()))?;
@@ -649,6 +680,41 @@ impl Catalog {
             .map_err(|e| CoreError::Catalog(e.to_string()))
     }
 
+    pub fn save_snapshot_schema_cache(
+        &self,
+        snapshot_id: &str,
+        schema_blake3: &str,
+        schema_ir_json: &str,
+    ) -> Result<(), CoreError> {
+        let now = now_epoch_ms();
+        self.conn
+            .execute(
+                "INSERT INTO snapshot_schema_cache (snapshot_id, schema_blake3, schema_ir_json, captured_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(snapshot_id) DO UPDATE SET
+                   schema_blake3 = excluded.schema_blake3,
+                   schema_ir_json = excluded.schema_ir_json,
+                   captured_at = excluded.captured_at",
+                params![snapshot_id, schema_blake3, schema_ir_json, now],
+            )
+            .map_err(|e| CoreError::Catalog(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_snapshot_schema_cache(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT schema_blake3, schema_ir_json FROM snapshot_schema_cache WHERE snapshot_id = ?1",
+                params![snapshot_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Catalog(e.to_string()))
+    }
+
     pub fn vacuum(&self) -> Result<(), CoreError> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
@@ -681,7 +747,8 @@ fn map_branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BranchRecord> {
         storage_ref: row.get(4)?,
         cow_method: row.get(5)?,
         is_protected: row.get::<_, i32>(6)? != 0,
-        created_at: row.get(7)?,
+        origin: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 

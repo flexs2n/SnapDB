@@ -232,6 +232,37 @@ fn slash_and_dash_branch_names_do_not_collide_and_duplicates_error() {
 
     let dup = run_snapdb(&repo, &["branch", "feat/billing", "--json"]);
     assert_eq!(dup.status.code(), Some(2));
+
+    assert!(
+        run_snapdb(&repo, &["switch", "main", "--json"])
+            .status
+            .success()
+    );
+    let prune_default = run_snapdb(&repo, &["prune", "--json"]);
+    assert!(prune_default.status.success());
+    let pd_json: Value = serde_json::from_slice(&prune_default.stdout).expect("json");
+    assert_eq!(
+        pd_json["data"]["removed_branches"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        0
+    );
+
+    let prune_all = run_snapdb(&repo, &["prune", "--all", "--json"]);
+    assert!(prune_all.status.success());
+    let pa_json: Value = serde_json::from_slice(&prune_all.stdout).expect("json");
+    assert_eq!(
+        pa_json["data"]["removed_branches"]
+            .as_array()
+            .expect("arr")
+            .len(),
+        2
+    );
+
+    let env_ps = run_snapdb(&repo, &["env", "--format", "powershell"]);
+    assert!(env_ps.status.success());
+    assert!(String::from_utf8_lossy(&env_ps.stdout).starts_with("$env:"));
 }
 
 #[test]

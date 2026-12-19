@@ -104,6 +104,9 @@ pub trait DatabaseEngine: Send + Sync {
     ) -> Result<(), EngineError>;
     async fn health_check(&self, target_ref: &str) -> Result<(), EngineError>;
     async fn drop_storage(&self, storage_ref: &str) -> Result<(), EngineError>;
+    async fn storage_size_bytes(&self, target_ref: &str) -> u64 {
+        std::fs::metadata(target_ref).map(|m| m.len()).unwrap_or(0)
+    }
     async fn introspect_schema(&self, target_ref: &str) -> Result<SchemaIr, EngineError>;
     async fn estimate_row_count(&self, target_ref: &str, table: &str)
     -> Result<usize, EngineError>;
