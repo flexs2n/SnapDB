@@ -1,24 +1,26 @@
+<div align="center">
+
 # SnapDB
 
 **Git for your local database.**
 
-[![CI](https://github.com/snapdb/snapdb/actions/workflows/ci.yml/badge.svg)](https://github.com/snapdb/snapdb/actions/workflows/ci.yml)
+Zero-daemon database branching, automatic `git worktree` isolation, and migration guardrails for developers and AI coding agents.
+
+[![CI](https://github.com/flexs2n/SnapDB/actions/workflows/ci.yml/badge.svg)](https://github.com/flexs2n/SnapDB/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/flexs2n/SnapDB?include_prereleases&label=release)](https://github.com/flexs2n/SnapDB/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.98%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.98%2B-orange.svg)](https://www.rust-lang.org/)
 
-SnapDB is a **local-first, zero-daemon, single-binary database lifecycle layer** for Git branches, parallel `git worktree`s, and autonomous coding agents.
+[Demo](#demo) · [Why SnapDB?](#why-snapdb) · [Install](#install) · [Engines](#engine-support) · [Agents & MCP](#ai-coding-agents--mcp) · [CLI Reference](#cli-reference)
 
-Modern software engineering isolates source code effortlessly across branches and parallel worktrees—yet local databases remain a single, shared, mutable bottleneck. Switching branches breaks migrations, parallel coding agents collide on the same local database, and reproducing stateful bugs requires manual dumps and guesswork.
+</div>
 
-SnapDB closes that gap without cloud lock-in, without replacing your database engine, and without privileged container hacks.
-
----
-
-## See It in Action
+<a id="demo"></a>
 
 ![SnapDB Worktree & Guardrail Demo](docs/demo.gif)
 
-> Reproducible [VHS](https://github.com/charmbracelet/vhs) script: [`docs/demo.tape`](docs/demo.tape) (`vhs docs/demo.tape`).
+<details>
+<summary><strong>Text transcript &amp; reproducible VHS script</strong> (<code>docs/demo.tape</code>)</summary>
 
 ```console
 $ snapdb init --source dev.db --agent --env-file .env.local
@@ -33,7 +35,7 @@ $ snapdb status --verify
 worktree=wt_0b0c45506bf4 git=feat/billing db=feat/billing engine=sqlite cow=fallback_copy base_stale=false healthy=true
 
 # Dry-run a destructive migration — blocked before touching the branch (exit code 6)
-$ snapdb run --ephemeral --fail-on-destructive -- sh -c 'sqlite3 "$DATABASE_PATH" "DROP TABLE users;"'
+$ snapdb run --ephemeral --fail-on-destructive -- sh -c 'sqlite3 "$DATABASE_PATH" < migrations/001_bad.sql'
 error [DIFF_GUARDRAIL_FAILED]: diff guardrail assertion failed
   guardrail [fail_on_destructive]: table 'users' was dropped
 hint: Review the diff output and fix or override the destructive change.
@@ -42,7 +44,7 @@ hint: Review the diff output and fix or override the destructive change.
 $ snapdb snapshot pre-migrate
 Snapshot snap_01ma752k2jxgzsztctm0tw24r2 created (label=pre-migrate, bytes=8192)
 
-$ snapdb run -- sh -c 'sqlite3 "$DATABASE_PATH" "ALTER TABLE users ADD COLUMN plan TEXT DEFAULT '\''free'\''; UPDATE users SET plan='\''pro'\'' WHERE id=1;"'
+$ snapdb run -- sh -c 'sqlite3 "$DATABASE_PATH" < migrations/002_add_plan.sql'
 $ snapdb diff
 Diff: base -> feat/billing
 Schema changes:
@@ -56,6 +58,10 @@ Row summary:
 $ snapdb rewind pre-migrate
 Rewind complete (op_01ma752kmmsnhvm5ajz28vv681)
 ```
+
+Regenerate the GIF anytime with [VHS](https://github.com/charmbracelet/vhs): `vhs docs/demo.tape` ([`docs/demo.tape`](docs/demo.tape)).
+
+</details>
 
 <details>
 <summary><strong>Machine-readable <code>--json</code> output (for Claude Code / Cursor / CI)</strong></summary>
@@ -84,82 +90,77 @@ Rewind complete (op_01ma752kmmsnhvm5ajz28vv681)
 
 ---
 
-## Key Capabilities
+## Why SnapDB?
 
-- **Engine-Consistent Branching & OS CoW:** Uses database-native consistency mechanisms (SQLite Online Backup API + `PRAGMA quick_check`, PostgreSQL 15–19 `CREATE DATABASE ... STRATEGY=FILE_COPY` with filesystem-gated `CLONE` & Docker Compose support, DuckDB `CHECKPOINT`, MySQL/MariaDB logical clones) paired with OS block-cloning (`clonefile` on APFS, `FICLONE` on Btrfs/XFS/ZFS, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS Dev Drive, and atomic fallback on `ext4`/NTFS).
-- **Automatic Git Worktree Isolation:** Anchors shared metadata and branch storage inside `<git-common-dir>/snapdb/` and keys worktrees by canonical path (`wt_<12hex>`). Every `git checkout` and `git worktree add` automatically binds to an isolated database.
-- **Agent-Native Safety & MCP:** Built-in `snapdb run` (`--auto-rewind`, `--ephemeral`, `--fail-on-destructive`), strict non-TTY behavior, versioned `--json` envelopes, deterministic exit codes (`0`–`6`), `snapdb init --agent` (`AGENTS.md` + `.mcp.json`), and a zero-network stdio MCP server (`snapdb mcp`).
-- **Deterministic Schema & Streaming PK Row Diff:** Canonical DDL comparison plus O(1)-memory two-pointer primary-key row diffing with explicit skip reporting (`no_primary_key`, `exceeds_row_limit`) and destructive-change CI/agent guardrails.
-- **Crash-Safe Rewind & Recovery:** 7-state SQLite WAL `op_journal`, pre-rewind preservation, active-connection/open-handle preflight checks, and deterministic `snapdb recover`.
-- **Portable Anonymized Bug-Repro Bundles:** `snapdb export --policy snapdb.anonymize.yaml` runs declarative PII scrubbing + a secondary regex PII scan and seals a `zstd`-compressed `.snap` archive verified with `BLAKE3` on `snapdb import`.
-- **Opt-In Local TCP Router, Parallel CI & TUI:** Loopback-only `snapdb proxy` (rewriting PostgreSQL `StartupMessage` database names and draining stale connections on branch switch), `snapdb ci run --workers <n>`, and `snapdb ui`.
+Git isolates source code effortlessly across branches and parallel worktrees—yet local databases remain a single, shared, mutable bottleneck:
+
+- **Branch switches break migrations:** Checking out another branch leaves orphaned columns, broken seeds, or failed down-migrations.
+- **Parallel agents collide:** Running 2–5 coding agents across `git worktree`s mutates the same local database simultaneously.
+- **Stateful bugs are painful to reproduce:** Sharing a broken local DB state means hand-rolling dumps and hoping no PII leaks.
+
+| Approach | 100% Local | Uses Your Real DB Engine | Auto `git worktree` Isolation | Zero-Daemon Binary |
+| :--- | :---: | :---: | :---: | :---: |
+| **SnapDB** | Yes | Yes (SQLite, Postgres, DuckDB, MySQL) | Yes | Yes |
+| **Cloud Branching** *(Neon, Supabase)* | No | Hosted only | No | No |
+| **Dolt** | Yes | Custom MySQL-compatible engine | No | No |
+| **Docker Compose / Manual Dumps** | Yes | Yes | Manual | No |
 
 ---
 
-## Engine Support & Maturity
+## Highlights
+
+- **Instant Branching & Worktree Isolation:** Every `git checkout` and `git worktree add` automatically binds to its own copy-on-write database.
+- **Destructive Migration Guardrails:** Dry-run any migration or test command in a disposable branch (`--ephemeral --fail-on-destructive`) and block drops or narrowing changes before they touch your data.
+- **Schema + Row Diffs:** Inspect exact DDL changes and primary-key row deltas in terminal, Markdown, JSON, or dialect-aware SQL patches.
+- **Crash-Safe Rewinds:** Checkpoint before risky work and roll back cleanly with active-connection checks and deterministic recovery.
+- **Built for AI Coding Agents:** Versioned `--json` envelopes, deterministic exit codes (`0`–`6`), `snapdb init --agent`, and a zero-network stdio MCP server (`snapdb mcp`).
+- **PII-Safe Bug-Repro Bundles:** Export scrubbed, compressed, integrity-verified `.snap` archives (`snapdb export` / `snapdb import`) to share exact bug states safely.
+
+---
+
+## Install
+
+### Prebuilt Binaries
+
+Download the latest stripped binary and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/flexs2n/SnapDB/releases) (Linux `x86_64`/`aarch64`, macOS Intel/Apple Silicon, Windows `x86_64`).
+
+### From Source (Rust 1.98+)
+
+```bash
+cargo install --git https://github.com/flexs2n/SnapDB.git snapdb-cli
+```
+
+### 60-Second Quickstart
+
+```bash
+# 1. Initialize in an existing repo (auto-detects .env, Prisma/Rails/Drizzle, or SQLite)
+snapdb init --agent --env-file .env.local
+
+# 2. Spin up an isolated parallel worktree — gets its own DB automatically
+git worktree add ../wt-billing -b feat/billing && cd ../wt-billing
+
+# 3. Dry-run a migration safely (exits 6 on destructive changes without touching your branch)
+snapdb run --ephemeral --fail-on-destructive -- npx prisma migrate dev
+```
+
+---
+
+## Engine Support
 
 | Engine | Tier | Cloning Mechanism | Verification |
 | :--- | :--- | :--- | :--- |
-| **SQLite** | **Tier 1** | Online Backup API + OS CoW (`clonefile`, `FICLONE`, ReFS `DUPLICATE_EXTENTS`) | Full unit + E2E + crash-recovery + worktree test suite |
-| **PostgreSQL 15–19** | **Tier 1** | `CREATE DATABASE ... STRATEGY=FILE_COPY` (PG 18 `file_copy_method=clone` when mount-matched) + Docker Compose detection | Live PostgreSQL 18 CI integration suite |
-| **DuckDB** | **Beta** | Quiesced `CHECKPOINT` + OS CoW (refuses dirty uncheckpointed WAL) | Unit tests (requires `duckdb` CLI on `PATH`) |
-| **MySQL / MariaDB** | **Beta** | Streaming `mysqldump \| mysql` logical clone + JSON row diff | Unit tests (requires `mysql` & `mysqldump` on `PATH`) |
+| **SQLite** | **Tier 1** | Online Backup API + OS CoW (`clonefile`, `FICLONE`, ReFS) | Full unit, E2E, crash-recovery & worktree suites |
+| **PostgreSQL 15–19** | **Tier 1** | `CREATE DATABASE ... STRATEGY=FILE_COPY` (PG 18 `CLONE` when supported) + Docker Compose detection | Live PostgreSQL 18 CI integration suite |
+| **DuckDB** | **Beta** | Quiesced `CHECKPOINT` + OS CoW (refuses dirty WAL) | Unit tests (requires `duckdb` CLI on `PATH`) |
+| **MySQL / MariaDB** | **Beta** | Streaming `mysqldump \| mysql` logical clone | Unit tests (requires `mysql` & `mysqldump` on `PATH`) |
 
 > **PostgreSQL active connections:** PostgreSQL forbids `CREATE DATABASE ... TEMPLATE` while any connection is open to the template database. Use `snapdb proxy` for zero-disconnect branch switching, or pass `--force` to `snapdb rewind` to terminate active connections before swapping.
 
 ---
 
-## Quickstart
+## AI Coding Agents & MCP
 
-### 1. Build from Source
-
-```bash
-git clone https://github.com/snapdb/snapdb.git
-cd snapdb
-cargo build --release
-```
-
-### 2. Initialize a Repository
-
-```bash
-# Auto-detects DATABASE_URL, .env, Prisma/Rails/Drizzle configs, or local SQLite files
-snapdb init --agent --env-file .env.local
-```
-
-This creates shared repository state inside `.git/snapdb/`, captures an immutable verified `base` snapshot, installs an idempotent `post-checkout` hook, writes `.env.snapdb` (and a fenced `# >>> snapdb >>>` block in `.env.local`), and scaffolds `AGENTS.md` + `.mcp.json`.
-
-### 3. Work Across Parallel Git Worktrees
-
-```bash
-git worktree add ../wt-billing -b feat/billing
-cd ../wt-billing
-snapdb status
-```
-
-`../wt-billing` automatically receives its own isolated branch database—migrations and tests in `wt-billing` never touch `main` or sibling worktrees.
-
-### 4. Dry-Run Risky Migrations & Rewind Safely
-
-```bash
-# Dry-run in a disposable CoW branch, fail with exit code 6 on destructive changes
-snapdb run --ephemeral --fail-on-destructive --json -- npx prisma migrate dev
-
-# Or run live with automatic checkpoint + rollback on non-zero exit
-snapdb run --auto-rewind -- pytest
-
-# Inspect DDL + bounded PK row diff
-snapdb diff --markdown
-
-# Rewind to any verified checkpoint
-snapdb snapshot pre-refactor
-snapdb rewind pre-refactor
-```
-
----
-
-## MCP Integration (Claude Code, Cursor, Codex CLI, Gemini CLI)
-
-Add SnapDB to your MCP client configuration (or let `snapdb init --agent` generate `.mcp.json`):
+Run `snapdb init --agent` to scaffold `AGENTS.md` and `.mcp.json` automatically, or register the stdio MCP server in Claude Code, Cursor, Codex CLI, or Gemini CLI:
 
 ```json
 {
@@ -172,41 +173,58 @@ Add SnapDB to your MCP client configuration (or let `snapdb init --agent` genera
 }
 ```
 
+<details>
+<summary><strong>10 MCP Tools &amp; 3 Read-Only Resources</strong></summary>
+
 | MCP Tool | Hint | Purpose |
 | :--- | :--- | :--- |
 | `snapdb_status` | `readOnlyHint` | Active worktree, Git/DB branch, engine, CoW mode, base freshness |
 | `snapdb_branch_list` | `readOnlyHint` | Managed branches and recent checkpoints (capped at 50) |
-| `snapdb_snapshot_create` | `idempotentHint: false` | Create an `auto_agent` verified checkpoint |
+| `snapdb_branch_create` | `idempotentHint: false` | Fork a new isolated DB branch |
+| `snapdb_branch_switch` | `idempotentHint: true` | Atomically switch the active worktree to another DB branch |
+| `snapdb_snapshot_create` | `idempotentHint: false` | Create a verified `auto_agent` checkpoint |
 | `snapdb_diff_summary` | `readOnlyHint` | Compact DDL + per-table row counts (never dumps raw rows) |
 | `snapdb_diff_table_rows` | `readOnlyHint` | Paginated single-table row deltas (`limit <= 50`) |
 | `snapdb_rewind_preview` | `readOnlyHint` | Check connection blockers and preview reverted changes |
 | `snapdb_rewind_execute` | `destructiveHint` | Execute crash-safe controlled rewind |
+| `snapdb_run_ephemeral` | `idempotentHint: false` | Run a command in a disposable branch with optional destructive guardrails |
 
 Exposed read-only MCP resources: `snapdb://active`, `snapdb://schema/current`, `snapdb://snapshots`.
+
+</details>
 
 ---
 
 ## CLI Reference
 
+<details>
+<summary><strong>All Commands</strong></summary>
+
 | Command | Purpose |
 | :--- | :--- |
 | `snapdb init [--source <ref>] [--env-file <path>] [--agent]` | Initialize repository, probe CoW, capture `base` snapshot, install hook |
 | `snapdb run [--auto-rewind\|--ephemeral] [--fail-on-destructive] -- <cmd>` | Run any command with isolated DB env injected |
-| `snapdb branch <name> [--from <ref>\|--from-worktree <path>]` / `snapdb branch delete <name>` | Fork or delete an isolated DB branch |
+| `snapdb branch <name> [--from <ref>\|--from-worktree <path>]` / `branch delete <name>` | Fork or delete an isolated DB branch |
 | `snapdb switch <name>` | Atomically bind active worktree to `<name>` |
 | `snapdb status [--verify]` / `snapdb list` / `snapdb log` | Inspect active binding, branches, disk usage, and checkpoint timeline |
 | `snapdb diff [base] [target]` | DDL + bounded keyset PK row diff (`--json`, `--markdown`, `--sql`, `--fail-on-destructive`) |
-| `snapdb snapshot [label]` / `snapdb snapshot delete <id>` / `snapdb rewind [label] [--force]` | Capture/delete checkpoints and perform controlled crash-safe rollback |
+| `snapdb snapshot [label]` / `snapshot delete <id>` / `rewind [label] [--force]` | Capture/delete checkpoints and perform crash-safe rollback |
 | `snapdb reset [--force]` / `snapdb refresh-base` / `snapdb promote` | Reset branch, refresh stale base, or promote branch to `main` |
 | `snapdb prune [--all]` / `snapdb gc` / `snapdb recover` | Prune stale worktrees & deleted Git branches / GC expired auto-snapshots / recover interrupted ops |
-| `snapdb export --output <file.snap> --policy <yaml>` / `snapdb import <file.snap>` | Export/import anonymized, `BLAKE3`-verified `.snap` bundles |
+| `snapdb env [--format sh\|powershell\|dotenv\|json]` | Emit shell-ready DB connection variables for the active branch |
+| `snapdb hook install` | Install or repair the idempotent `post-checkout` Git hook |
+| `snapdb mcp [--repo <path>]` | Start the zero-network stdio MCP server |
+| `snapdb export --output <file.snap> --policy <yaml>` / `import <file.snap>` | Export/import anonymized, `BLAKE3`-verified `.snap` bundles |
 | `snapdb proxy [--port 54320] [--upstream 127.0.0.1:5432]` | Opt-in loopback TCP router with Postgres `StartupMessage` rewriting |
 | `snapdb ci run --workers <n> -- <cmd>` | Mint isolated ephemeral DB branches per parallel CI worker |
 | `snapdb ui` | Interactive `ratatui` branch, snapshot, and diff viewer |
 | `snapdb doctor [--fix]` | Self-healing repository, CoW, hook, and active DB diagnostics |
 | `snapdb completions <bash\|zsh\|fish\|powershell>` | Generate shell completion scripts |
 
-### Deterministic Exit Codes
+</details>
+
+<details>
+<summary><strong>Deterministic Exit Codes (<code>0</code>–<code>6</code>)</strong></summary>
 
 | Code | Meaning |
 | :--- | :--- |
@@ -218,15 +236,21 @@ Exposed read-only MCP resources: `snapdb://active`, `snapdb://schema/current`, `
 | `5` | Incomplete `op_journal` crash state detected (run `snapdb recover`) |
 | `6` | Diff guardrail assertion failed (`--fail-on-destructive` / `--fail-on-schema-drift`) |
 
----
+</details>
 
-## Architecture
+<details>
+<summary><strong>Architecture &amp; Internals</strong></summary>
+
+- **Shared Storage & Worktree Keying:** Anchors catalog state (`meta.db`), advisory cross-process locks (`snapdb.lock`), and branch storage inside `<git-common-dir>/snapdb/`, keying worktrees by canonical path (`wt_<12hex>`).
+- **OS Copy-on-Write:** Uses `clonefile` (APFS), `FICLONE` (Btrfs/XFS/ZFS), `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (Windows ReFS Dev Drive), and atomic copy fallback (`ext4`/NTFS).
+- **Crash-Safe State Machine:** 7-state SQLite WAL `op_journal`, pre-rewind preservation, open-handle/connection preflight checks (including Windows Restart Manager), and deterministic `snapdb recover`.
+- **Portable Bundles:** YAML-driven PII scrubbing + secondary regex scan, `zstd` compression, and `BLAKE3` verification.
 
 ```mermaid
 flowchart TB
     CLI["snapdb-cli / snapdb-mcp / snapdb-tui"] --> CORE["snapdb-core (Git, meta.db, op_journal, rewind, run, ci)"]
     PRX["snapdb-proxy (127.0.0.1 TCP + PG StartupMessage)"] -.-> CORE
-    CORE --> DIFF["snapdb-diff (DDL IR + streaming PK merge-join + guardrails)"]
+    CORE --> DIFF["snapdb-diff (DDL IR + keyset PK merge-join + guardrails)"]
     CORE --> ANO["snapdb-anonymize (YAML PII scrubber + zstd .snap)"]
     CORE --> ENG["snapdb-engine (DatabaseEngine trait + localhost guard)"]
     ENG --> SQL["snapdb-engine-sqlite"]
@@ -238,16 +262,16 @@ flowchart TB
     DUCK --> COW
 ```
 
+</details>
+
 ---
 
 ## Security & Local-First Guarantees
 
-- **Strict Localhost Guardrail:** Refuses any non-loopback network host (`!= localhost`, `127.0.0.1`, `::1`, or Unix socket) with exit code `4`.
+- **Strict Localhost Guardrail:** Refuses any non-loopback network host (including query `host`/`hostaddr`, `PGHOST`, and libpq key=value strings) with exit code `4`.
 - **Zero Credential Persistence:** Passwords are never written to `config.toml`, `meta.db`, `--json`, or `.snap` bundles; transient credentials are wrapped in `zeroize::Zeroizing<String>`.
 - **Zero Telemetry & Zero Cloud:** No accounts, no outbound HTTP requests, no embedded LLM calls.
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
-
-## License
+See [SECURITY.md](SECURITY.md) for vulnerability reporting, [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines, and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 Licensed under the [MIT License](LICENSE).
