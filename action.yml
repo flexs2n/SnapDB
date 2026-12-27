@@ -86,7 +86,7 @@ runs:
         INPUT_MAX_DELETES: ${{ inputs.max-deletes }}
         INPUT_FAIL_DRIFT: ${{ inputs.fail-on-schema-drift }}
       run: |
-        set -uo pipefail
+        set -euo pipefail
         if [ ! -f ".git/snapdb/config.toml" ]; then
           INIT_ARGS=(init --no-hook)
           if [ -n "${INPUT_SOURCE}" ]; then
@@ -105,8 +105,8 @@ runs:
         trap cleanup EXIT
 
         "${SNAPDB_BIN}" branch "${GUARD_BRANCH}" --from "${ORIG_BRANCH}"
-        "${SNAPDB_BIN}" run -- sh -c "${INPUT_COMMAND}"
-        CMD_EXIT=$?
+        CMD_EXIT=0
+        "${SNAPDB_BIN}" run -- sh -c "${INPUT_COMMAND}" || CMD_EXIT=$?
 
         DIFF_ARGS=(diff "${ORIG_BRANCH}" "${GUARD_BRANCH}" --markdown)
         if [ "${INPUT_FAIL_DESTRUCTIVE}" = "true" ]; then
@@ -120,8 +120,8 @@ runs:
         fi
 
         DIFF_FILE="${RUNNER_TEMP}/snapdb-diff.md"
-        "${SNAPDB_BIN}" "${DIFF_ARGS[@]}" > "${DIFF_FILE}" 2>&1
-        DIFF_EXIT=$?
+        DIFF_EXIT=0
+        "${SNAPDB_BIN}" "${DIFF_ARGS[@]}" > "${DIFF_FILE}" 2>&1 || DIFF_EXIT=$?
 
         FINAL_EXIT=0
         if [ "${CMD_EXIT}" -ne 0 ]; then
