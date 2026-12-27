@@ -4,6 +4,7 @@ mod introspect;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,8 +12,8 @@ use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
 use snapdb_cow::{CopyOnWriteBackend, FsCapability, OsCowBackend};
 use snapdb_engine::{
-    BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine, EngineError, SchemaIr,
-    SnapshotReceipt, TableIr,
+    BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine, EngineError, ReadSession,
+    SchemaIr, SnapshotReceipt, TableIr,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -171,6 +172,19 @@ impl DatabaseEngine for SqliteEngine {
         .map_err(|e| EngineError::Backend(e.to_string()))?
     }
 
+    async fn open_read_session<'a>(
+        &'a self,
+        target_ref: &str,
+    ) -> Result<Box<dyn ReadSession + 'a>, EngineError> {
+        let target = PathBuf::from(target_ref);
+        let conn = tokio::task::spawn_blocking(move || open_readonly(&target))
+            .await
+            .map_err(|e| EngineError::Backend(e.to_string()))??;
+        Ok(Box::new(SqliteReadSession {
+            conn: Arc::new(Mutex::new(conn)),
+        }))
+    }
+
     async fn fetch_pk_chunk(
         &self,
         target_ref: &str,
@@ -184,6 +198,57 @@ impl DatabaseEngine for SqliteEngine {
         tokio::task::spawn_blocking(move || {
             let conn = open_readonly(&target)?;
             introspect::fetch_pk_chunk(&conn, &table, after_owned.as_deref(), limit)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+    }
+}
+
+struct SqliteReadSession {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[async_trait]
+impl ReadSession for SqliteReadSession {
+    async fn introspect_schema(&self) -> Result<SchemaIr, EngineError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            introspect::introspect_schema(&guard)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+    }
+
+    async fn estimate_row_count(&self, table: &str) -> Result<usize, EngineError> {
+        let conn = Arc::clone(&self.conn);
+        let table = table.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            introspect::estimate_row_count(&guard, &table)
+        })
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+    }
+
+    async fn fetch_pk_chunk(
+        &self,
+        table: &TableIr,
+        after_pk: Option<&[snapdb_engine::CanonicalValue]>,
+        limit: usize,
+    ) -> Result<Vec<CanonicalRow>, EngineError> {
+        let conn = Arc::clone(&self.conn);
+        let table = table.clone();
+        let after_owned = after_pk.map(|s| s.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            introspect::fetch_pk_chunk(&guard, &table, after_owned.as_deref(), limit)
         })
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?

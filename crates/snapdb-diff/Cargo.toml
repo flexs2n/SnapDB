@@ -11,5 +11,7 @@ serde.workspace = true
 snapdb-engine = { path = "../snapdb-engine" }
 
 [dev-dependencies]
+async-trait.workspace = true
 proptest.workspace = true
+snapdb-cow = { path = "../snapdb-cow" }
 tokio.workspace = true

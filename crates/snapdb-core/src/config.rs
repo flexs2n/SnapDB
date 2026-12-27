@@ -16,6 +16,8 @@ pub struct RepoConfig {
     pub max_diff_rows: usize,
     pub retention_auto_snapshots: usize,
     pub pg_file_copy_method: Option<String>,
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
     pub docker_postgres: bool,
     pub migration_paths: Vec<String>,
 }

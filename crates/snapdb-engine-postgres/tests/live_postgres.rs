@@ -133,12 +133,47 @@ async fn live_postgres_snapshot_branch_introspect_and_force_rewind() {
         .expect("chunk 2");
     assert_eq!(chunk2.len(), 1);
 
+    let session = engine
+        .open_read_session(&branch_db)
+        .await
+        .expect("open read session");
+    let session_schema = session.introspect_schema().await.expect("session schema");
+    assert!(session_schema.tables.contains_key("parents"));
+    assert_eq!(
+        session
+            .estimate_row_count("parents")
+            .await
+            .expect("session count"),
+        2
+    );
+    let s_chunk = session
+        .fetch_pk_chunk(parents, None, 10)
+        .await
+        .expect("session chunk");
+    assert_eq!(s_chunk.len(), 2);
+    drop(session);
+
     let branch_dsn = engine.dsn_for_database(&branch_db).expect("branch dsn");
     let (_idle_client, idle_conn) = tokio_postgres::connect(&branch_dsn, NoTls)
         .await
         .expect("open idle blocker");
     tokio::spawn(async move {
         let _ = idle_conn.await;
+    });
+
+    let quiesce_snap_db = format!("snapdb_it_qsnap_{suffix}");
+    let q_receipt = engine
+        .create_snapshot_quiesced(&branch_db, &quiesce_snap_db, true)
+        .await
+        .expect("quiesce snapshot must succeed even with idle blocker");
+    assert!(q_receipt.verified);
+    let _ = engine.drop_storage(&quiesce_snap_db).await;
+
+    let (_idle_client2, idle_conn2) = tokio_postgres::connect(&branch_dsn, NoTls)
+        .await
+        .expect("open second idle blocker");
+    tokio::spawn(async move {
+        let _ = idle_conn2.await;
     });
 
     engine
@@ -155,4 +190,28 @@ async fn live_postgres_snapshot_branch_introspect_and_force_rewind() {
     let _ = engine.drop_storage(&branch_db).await;
     let _ = engine.drop_storage(&snap_db).await;
     let _ = engine.drop_storage(&src_db).await;
+}
+
+#[tokio::test]
+async fn live_postgres_tls_require_connects_and_checks_health() {
+    let Ok(tls_url) = std::env::var("SNAPDB_TEST_PG_TLS_URL") else {
+        return;
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let engine = PostgresEngine::new(
+        Zeroizing::new(tls_url.clone()),
+        dir.path().to_path_buf(),
+        None,
+        false,
+    )
+    .expect("tls engine");
+
+    let db_name = snapdb_engine_postgres::extract_database_name(&tls_url).expect("db name");
+    engine.health_check(&db_name).await.expect("tls health");
+    let session = engine
+        .open_read_session(&db_name)
+        .await
+        .expect("tls read session");
+    let _ = session.introspect_schema().await.expect("tls introspect");
 }

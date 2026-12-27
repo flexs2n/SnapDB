@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use snapdb_engine::{
-    CanonicalRow, CanonicalValue, DatabaseEngine, EngineError, RowSkipReason, TableIr,
+    CanonicalRow, CanonicalValue, DatabaseEngine, EngineError, ReadSession, RowSkipReason, TableIr,
 };
 
 const CHUNK_SIZE: usize = 1_000;
@@ -73,6 +73,25 @@ pub async fn diff_table_rows(
     target_table: &TableIr,
     opts: RowDiffOptions,
 ) -> Result<TableRowDiff, EngineError> {
+    let base_session = engine.open_read_session(base_ref).await?;
+    let target_session = engine.open_read_session(target_ref).await?;
+    diff_table_rows_with_sessions(
+        base_session.as_ref(),
+        target_session.as_ref(),
+        base_table,
+        target_table,
+        opts,
+    )
+    .await
+}
+
+pub async fn diff_table_rows_with_sessions(
+    base_session: &dyn ReadSession,
+    target_session: &dyn ReadSession,
+    base_table: &TableIr,
+    target_table: &TableIr,
+    opts: RowDiffOptions,
+) -> Result<TableRowDiff, EngineError> {
     if base_table.primary_key.is_empty() || base_table.primary_key != target_table.primary_key {
         return Ok(TableRowDiff::Skipped {
             table: base_table.name.clone(),
@@ -80,11 +99,9 @@ pub async fn diff_table_rows(
         });
     }
 
-    let base_count = engine
-        .estimate_row_count(base_ref, &base_table.name)
-        .await?;
-    let target_count = engine
-        .estimate_row_count(target_ref, &target_table.name)
+    let base_count = base_session.estimate_row_count(&base_table.name).await?;
+    let target_count = target_session
+        .estimate_row_count(&target_table.name)
         .await?;
     if base_count > opts.max_diff_rows || target_count > opts.max_diff_rows {
         return Ok(TableRowDiff::Skipped {
@@ -93,8 +110,8 @@ pub async fn diff_table_rows(
         });
     }
 
-    let mut base_cursor = ChunkCursor::new(engine, base_ref, base_table);
-    let mut target_cursor = ChunkCursor::new(engine, target_ref, target_table);
+    let mut base_cursor = ChunkCursor::new(base_session, base_table);
+    let mut target_cursor = ChunkCursor::new(target_session, target_table);
     let mut acc = DiffAccumulator::new(opts.sample_limit);
 
     loop {
@@ -179,8 +196,7 @@ pub fn merge_join_sorted_slices(
 }
 
 struct ChunkCursor<'a> {
-    engine: &'a dyn DatabaseEngine,
-    target_ref: &'a str,
+    session: &'a dyn ReadSession,
     table: &'a TableIr,
     last_pk: Option<Vec<CanonicalValue>>,
     buffer: Vec<CanonicalRow>,
@@ -189,10 +205,9 @@ struct ChunkCursor<'a> {
 }
 
 impl<'a> ChunkCursor<'a> {
-    fn new(engine: &'a dyn DatabaseEngine, target_ref: &'a str, table: &'a TableIr) -> Self {
+    fn new(session: &'a dyn ReadSession, table: &'a TableIr) -> Self {
         Self {
-            engine,
-            target_ref,
+            session,
             table,
             last_pk: None,
             buffer: Vec::new(),
@@ -206,13 +221,8 @@ impl<'a> ChunkCursor<'a> {
             return Ok(());
         }
         let chunk = self
-            .engine
-            .fetch_pk_chunk(
-                self.target_ref,
-                self.table,
-                self.last_pk.as_deref(),
-                CHUNK_SIZE,
-            )
+            .session
+            .fetch_pk_chunk(self.table, self.last_pk.as_deref(), CHUNK_SIZE)
             .await?;
         if chunk.len() < CHUNK_SIZE {
             self.exhausted = true;

@@ -15,6 +15,7 @@ use snapdb_engine_duckdb::DuckDbEngine;
 use snapdb_engine_mysql::{MysqlEngine, extract_mysql_database_name, rewrite_mysql_dsn_database};
 use snapdb_engine_postgres::{
     PostgresEngine, detect_docker_compose_postgres, extract_database_name, rewrite_dsn_database,
+    rewrite_dsn_host_port,
 };
 use snapdb_engine_sqlite::SqliteEngine;
 use ulid::Ulid;
@@ -44,6 +45,8 @@ pub struct InitOptions {
     pub env_file: Option<String>,
     pub scaffold_agent: bool,
     pub install_hook: bool,
+    pub proxy_port: Option<u16>,
+    pub quiesce: bool,
     pub snapdb_bin: String,
 }
 
@@ -71,6 +74,8 @@ pub struct InitResult {
     pub db_branch: String,
     pub cow_method: String,
     pub docker_postgres: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proxy_port: Option<u16>,
     pub agent_file: Option<String>,
 }
 
@@ -241,6 +246,12 @@ impl SnapDb {
             resolve_init_source(&git.worktree_root, opts.engine, opts.source_ref)?;
         validate_local_dsn(&source_ref)?;
 
+        if opts.proxy_port.is_some() && engine_name != "postgres" {
+            return Err(CoreError::Usage(format!(
+                "--proxy is only supported for postgres repositories (detected engine '{engine_name}')"
+            )));
+        }
+
         let docker_postgres =
             engine_name == "postgres" && detect_docker_compose_postgres(&git.worktree_root);
         let migration_paths = detect_migration_paths(&git.worktree_root);
@@ -253,6 +264,7 @@ impl SnapDb {
             max_diff_rows: 100_000,
             retention_auto_snapshots: 10,
             pg_file_copy_method: None,
+            proxy_port: opts.proxy_port,
             docker_postgres,
             migration_paths,
         };
@@ -270,7 +282,7 @@ impl SnapDb {
         let snap_storage = build_snapshot_storage_ref(&git, &config.engine, &snap_id);
         let source_engine_ref = resolve_engine_source_ref(&config.engine, &source_ref)?;
         let receipt = engine
-            .create_snapshot(&source_engine_ref, &snap_storage)
+            .create_snapshot_quiesced(&source_engine_ref, &snap_storage, opts.quiesce)
             .await?;
 
         let migration_hash = compute_migration_hash(&git.worktree_root, &config.migration_paths);
@@ -357,6 +369,7 @@ impl SnapDb {
             db_branch: main_branch_name,
             cow_method: branch_receipt.cow_method,
             docker_postgres,
+            proxy_port: config.proxy_port,
             agent_file,
         })
     }
@@ -469,7 +482,18 @@ impl SnapDb {
         source: BranchSource,
         switch_to: bool,
     ) -> Result<BranchRecord, CoreError> {
-        self.create_branch_with_origin(name, source, switch_to, "manual")
+        self.create_branch_with_origin(name, source, switch_to, "manual", false)
+            .await
+    }
+
+    pub async fn create_branch_quiesced(
+        &self,
+        name: &str,
+        source: BranchSource,
+        switch_to: bool,
+        quiesce: bool,
+    ) -> Result<BranchRecord, CoreError> {
+        self.create_branch_with_origin(name, source, switch_to, "manual", quiesce)
             .await
     }
 
@@ -479,6 +503,7 @@ impl SnapDb {
         source: BranchSource,
         switch_to: bool,
         origin: &str,
+        quiesce: bool,
     ) -> Result<BranchRecord, CoreError> {
         let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
@@ -507,7 +532,13 @@ impl SnapDb {
                     (Some(snap.snapshot_id), snap.storage_ref)
                 } else if let Some(br) = self.catalog.get_branch_by_name(&ref_name)? {
                     let temp_snap = self
-                        .capture_snapshot_from(&br.storage_ref, Some(&br.branch_id), None, "manual")
+                        .capture_snapshot_from_quiesced(
+                            &br.storage_ref,
+                            Some(&br.branch_id),
+                            None,
+                            "manual",
+                            quiesce,
+                        )
                         .await?;
                     (Some(temp_snap.snapshot_id), temp_snap.storage_ref)
                 } else {
@@ -528,11 +559,12 @@ impl SnapDb {
                     .get_branch_by_id(&other_br_id)?
                     .ok_or(CoreError::NotFound(other_br_id))?;
                 let snap = self
-                    .capture_snapshot_from(
+                    .capture_snapshot_from_quiesced(
                         &other_br.storage_ref,
                         Some(&other_br.branch_id),
                         Some(format!("fork-from-{}", other_br.name)),
                         "manual",
+                        quiesce,
                     )
                     .await?;
                 (Some(snap.snapshot_id), snap.storage_ref)
@@ -544,7 +576,7 @@ impl SnapDb {
         let branch_storage = build_branch_storage_ref(&self.git, &self.config.engine, &branch_id);
         let receipt = self
             .engine
-            .create_branch(&source_storage_ref, &branch_storage, &fs_cap)
+            .create_branch_quiesced(&source_storage_ref, &branch_storage, &fs_cap, quiesce)
             .await?;
 
         let record = BranchRecord {
@@ -581,11 +613,26 @@ impl SnapDb {
         label: Option<String>,
         kind: &str,
     ) -> Result<SnapshotRecord, CoreError> {
+        self.snapshot_quiesced(label, kind, false).await
+    }
+
+    pub async fn snapshot_quiesced(
+        &self,
+        label: Option<String>,
+        kind: &str,
+        quiesce: bool,
+    ) -> Result<SnapshotRecord, CoreError> {
         let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let branch = self.active_branch()?;
-        self.capture_snapshot_from(&branch.storage_ref, Some(&branch.branch_id), label, kind)
-            .await
+        self.capture_snapshot_from_quiesced(
+            &branch.storage_ref,
+            Some(&branch.branch_id),
+            label,
+            kind,
+            quiesce,
+        )
+        .await
     }
 
     pub async fn diff(
@@ -714,6 +761,14 @@ impl SnapDb {
     }
 
     pub async fn refresh_base(&self, from_active: bool) -> Result<RefreshBaseResult, CoreError> {
+        self.refresh_base_quiesced(from_active, false).await
+    }
+
+    pub async fn refresh_base_quiesced(
+        &self,
+        from_active: bool,
+        quiesce: bool,
+    ) -> Result<RefreshBaseResult, CoreError> {
         let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
         let source_ref = if from_active {
@@ -724,7 +779,10 @@ impl SnapDb {
 
         let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
         let dest_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &snap_id);
-        let receipt = self.engine.create_snapshot(&source_ref, &dest_ref).await?;
+        let receipt = self
+            .engine
+            .create_snapshot_quiesced(&source_ref, &dest_ref, quiesce)
+            .await?;
         let migration_hash =
             compute_migration_hash(&self.git.worktree_root, &self.config.migration_paths);
 
@@ -902,6 +960,7 @@ impl SnapDb {
             BranchSource::SnapshotOrBranch(snap.snapshot_id),
             true,
             "imported",
+            false,
         )
         .await
     }
@@ -923,7 +982,7 @@ impl SnapDb {
                 .engine
                 .create_branch(&base.storage_ref, &branch_ref, &fs_cap)
                 .await?;
-            let env_val = format_env_value(
+            let env_val = format_env_value_direct(
                 &self.config,
                 &receipt.storage_ref,
                 self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
@@ -1186,7 +1245,7 @@ impl SnapDb {
             .create_branch(&snap_receipt.storage_ref, &temp_branch_ref, &fs_cap)
             .await?;
 
-        let env_val = format_env_value(
+        let env_val = format_env_value_direct(
             &self.config,
             &branch_receipt.storage_ref,
             self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
@@ -1255,7 +1314,13 @@ impl SnapDb {
         }
 
         let branch = self
-            .create_branch_with_origin(&target_name, BranchSource::DefaultBase, true, "git_auto")
+            .create_branch_with_origin(
+                &target_name,
+                BranchSource::DefaultBase,
+                true,
+                "git_auto",
+                false,
+            )
             .await?;
         Ok(Some(branch))
     }
@@ -1658,11 +1723,23 @@ impl SnapDb {
         label: Option<String>,
         kind: &str,
     ) -> Result<SnapshotRecord, CoreError> {
+        self.capture_snapshot_from_quiesced(source_storage_ref, branch_id, label, kind, false)
+            .await
+    }
+
+    async fn capture_snapshot_from_quiesced(
+        &self,
+        source_storage_ref: &str,
+        branch_id: Option<&str>,
+        label: Option<String>,
+        kind: &str,
+        quiesce: bool,
+    ) -> Result<SnapshotRecord, CoreError> {
         let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
         let dest_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &snap_id);
         let receipt = self
             .engine
-            .create_snapshot(source_storage_ref, &dest_ref)
+            .create_snapshot_quiesced(source_storage_ref, &dest_ref, quiesce)
             .await?;
 
         let summary_json = Some(format!("{} bytes", receipt.size_bytes));
@@ -2049,6 +2126,20 @@ fn sanitize_source_for_config(
 }
 
 fn format_env_value(
+    config: &RepoConfig,
+    storage_ref: &str,
+    runtime_pg_dsn: Option<&str>,
+) -> Result<String, CoreError> {
+    let direct = format_env_value_direct(config, storage_ref, runtime_pg_dsn)?;
+    if config.engine == "postgres"
+        && let Some(port) = config.proxy_port
+    {
+        return Ok(rewrite_dsn_host_port(&direct, "127.0.0.1", port)?);
+    }
+    Ok(direct)
+}
+
+fn format_env_value_direct(
     config: &RepoConfig,
     storage_ref: &str,
     runtime_pg_dsn: Option<&str>,

@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+native-tls.workspace = true
+postgres-native-tls.workspace = true
 snapdb-cow = { path = "../snapdb-cow" }
 snapdb-engine = { path = "../snapdb-engine" }
 tokio.workspace = true

@@ -66,6 +66,47 @@ pub enum EngineError {
 }
 
 #[async_trait]
+pub trait ReadSession: Send + Sync {
+    async fn introspect_schema(&self) -> Result<SchemaIr, EngineError>;
+    async fn estimate_row_count(&self, table: &str) -> Result<usize, EngineError>;
+    async fn fetch_pk_chunk(
+        &self,
+        table: &TableIr,
+        after_pk: Option<&[CanonicalValue]>,
+        limit: usize,
+    ) -> Result<Vec<CanonicalRow>, EngineError>;
+}
+
+struct FallbackReadSession<'a, E: DatabaseEngine + ?Sized> {
+    engine: &'a E,
+    target_ref: String,
+}
+
+#[async_trait]
+impl<E: DatabaseEngine + ?Sized> ReadSession for FallbackReadSession<'_, E> {
+    async fn introspect_schema(&self) -> Result<SchemaIr, EngineError> {
+        self.engine.introspect_schema(&self.target_ref).await
+    }
+
+    async fn estimate_row_count(&self, table: &str) -> Result<usize, EngineError> {
+        self.engine
+            .estimate_row_count(&self.target_ref, table)
+            .await
+    }
+
+    async fn fetch_pk_chunk(
+        &self,
+        table: &TableIr,
+        after_pk: Option<&[CanonicalValue]>,
+        limit: usize,
+    ) -> Result<Vec<CanonicalRow>, EngineError> {
+        self.engine
+            .fetch_pk_chunk(&self.target_ref, table, after_pk, limit)
+            .await
+    }
+}
+
+#[async_trait]
 pub trait DatabaseEngine: Send + Sync {
     fn engine_name(&self) -> &'static str;
     fn validate_local_only(&self) -> Result<(), EngineError>;
@@ -74,12 +115,38 @@ pub trait DatabaseEngine: Send + Sync {
         source_ref: &str,
         dest_ref: &str,
     ) -> Result<SnapshotReceipt, EngineError>;
+    async fn create_snapshot_quiesced(
+        &self,
+        source_ref: &str,
+        dest_ref: &str,
+        _quiesce: bool,
+    ) -> Result<SnapshotReceipt, EngineError> {
+        self.create_snapshot(source_ref, dest_ref).await
+    }
     async fn create_branch(
         &self,
         from_ref: &str,
         branch_ref: &str,
         fs_cap: &FsCapability,
     ) -> Result<BranchReceipt, EngineError>;
+    async fn create_branch_quiesced(
+        &self,
+        from_ref: &str,
+        branch_ref: &str,
+        fs_cap: &FsCapability,
+        _quiesce: bool,
+    ) -> Result<BranchReceipt, EngineError> {
+        self.create_branch(from_ref, branch_ref, fs_cap).await
+    }
+    async fn open_read_session<'a>(
+        &'a self,
+        target_ref: &str,
+    ) -> Result<Box<dyn ReadSession + 'a>, EngineError> {
+        Ok(Box::new(FallbackReadSession {
+            engine: self,
+            target_ref: target_ref.to_string(),
+        }))
+    }
     async fn active_connections(
         &self,
         target_ref: &str,

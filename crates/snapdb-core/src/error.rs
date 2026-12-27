@@ -93,7 +93,8 @@ impl CoreError {
         match self {
             Self::NotInitialized => "Run 'snapdb init' in this repository.".to_string(),
             Self::ActiveConnections { .. } => {
-                "Stop local app connections or re-run with '--force'.".to_string()
+                "Stop local app connections, use 'snapdb proxy', or re-run with '--quiesce' (init/snapshot/branch) or '--force' (rewind/reset)."
+                    .to_string()
             }
             Self::RemoteHostRefused(_) => {
                 "Point SnapDB at a local database (localhost, 127.0.0.1, ::1, or Unix socket)."

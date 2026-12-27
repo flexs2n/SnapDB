@@ -66,6 +66,21 @@ enum Commands {
         agent: bool,
         #[arg(long, help = "Skip installing the Git post-checkout hook")]
         no_hook: bool,
+        #[arg(
+            long,
+            help = "Configure PostgreSQL env files to connect via loopback 'snapdb proxy' for zero-disconnect switching"
+        )]
+        proxy: bool,
+        #[arg(
+            long,
+            help = "Loopback TCP port for '--proxy' (defaults to 54320 when --proxy is set)"
+        )]
+        proxy_port: Option<u16>,
+        #[arg(
+            long,
+            help = "Terminate active connections on the source database (with logical fallback) if blocking snapshot creation"
+        )]
+        quiesce: bool,
     },
     #[command(
         about = "Run a command against the active or an ephemeral DB branch with optional guardrails"
@@ -128,6 +143,11 @@ enum Commands {
             help = "Create the branch without switching the current worktree to it"
         )]
         no_switch: bool,
+        #[arg(
+            long,
+            help = "Terminate active connections on the source database (with logical fallback) if blocking branch creation"
+        )]
+        quiesce: bool,
     },
     #[command(about = "Switch the current worktree to an existing DB branch")]
     Switch {
@@ -202,6 +222,11 @@ enum Commands {
         target: Option<String>,
         #[arg(long, short = 'D', help = "Delete the specified snapshot")]
         delete: bool,
+        #[arg(
+            long,
+            help = "Terminate active connections on the active database (with logical fallback) if blocking snapshot creation"
+        )]
+        quiesce: bool,
     },
     #[command(about = "Rewind the active DB branch to a snapshot with crash-safe journaling")]
     Rewind {
@@ -222,6 +247,11 @@ enum Commands {
             help = "Capture the new base snapshot from the currently active DB branch"
         )]
         from_active: bool,
+        #[arg(
+            long,
+            help = "Terminate active connections on the source database (with logical fallback) if blocking base refresh"
+        )]
+        quiesce: bool,
     },
     #[command(
         about = "Promote a feature DB branch into the protected main branch with automatic backup"
@@ -292,10 +322,9 @@ enum Commands {
     Proxy {
         #[arg(
             long,
-            default_value_t = 54320,
-            help = "Localhost TCP port to listen on"
+            help = "Localhost TCP port to listen on (defaults to configured proxy_port or 54320)"
         )]
-        port: u16,
+        port: Option<u16>,
         #[arg(
             long,
             default_value = "127.0.0.1:5432",
@@ -405,7 +434,15 @@ async fn dispatch(
             env_file,
             agent,
             no_hook,
+            proxy,
+            proxy_port,
+            quiesce,
         } => {
+            let resolved_proxy_port = if proxy || proxy_port.is_some() {
+                Some(proxy_port.unwrap_or(54320))
+            } else {
+                None
+            };
             let res = SnapDb::init(
                 cwd,
                 InitOptions {
@@ -414,6 +451,8 @@ async fn dispatch(
                     env_file,
                     scaffold_agent: agent,
                     install_hook: !no_hook,
+                    proxy_port: resolved_proxy_port,
+                    quiesce,
                     snapdb_bin,
                 },
             )
@@ -425,6 +464,9 @@ async fn dispatch(
                     "Initialized SnapDB ({}, branch '{}', cow={}, worktree={})",
                     res.engine, res.db_branch, res.cow_method, res.worktree_id
                 );
+                if let Some(p) = res.proxy_port {
+                    println!("Proxy mode enabled: start router with 'snapdb proxy --port {p}'");
+                }
             }
             Ok(EXIT_OK)
         }
@@ -469,6 +511,7 @@ async fn dispatch(
             from,
             from_worktree,
             no_switch,
+            quiesce,
         } => {
             let snapdb = SnapDb::open(cwd)?;
             if delete || name == "delete" {
@@ -502,7 +545,9 @@ async fn dispatch(
             } else {
                 BranchSource::DefaultBase
             };
-            let branch = snapdb.create_branch(&name, source, !no_switch).await?;
+            let branch = snapdb
+                .create_branch_quiesced(&name, source, !no_switch, quiesce)
+                .await?;
             if as_json {
                 print_json_ok("branch", &branch);
             } else {
@@ -690,6 +735,7 @@ async fn dispatch(
             label,
             target,
             delete,
+            quiesce,
         } => {
             let snapdb = SnapDb::open(cwd)?;
             if delete || label.as_deref() == Some("delete") {
@@ -715,7 +761,7 @@ async fn dispatch(
                     "unexpected extra argument; use 'snapdb snapshot [label]' or 'snapdb snapshot delete <id-or-label>'".to_string(),
                 ));
             }
-            let snap = snapdb.snapshot(label, "manual").await?;
+            let snap = snapdb.snapshot_quiesced(label, "manual", quiesce).await?;
             let _ = events.emit(
                 "snapshot.created",
                 &snapdb.git.worktree_id,
@@ -758,9 +804,12 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
-        Commands::RefreshBase { from_active } => {
+        Commands::RefreshBase {
+            from_active,
+            quiesce,
+        } => {
             let snapdb = SnapDb::open(cwd)?;
-            let res = snapdb.refresh_base(from_active).await?;
+            let res = snapdb.refresh_base_quiesced(from_active, quiesce).await?;
             if as_json {
                 print_json_ok("refresh-base", &res);
             } else {
@@ -945,6 +994,7 @@ async fn dispatch(
         }
         Commands::Proxy { port, upstream } => {
             let snapdb = SnapDb::open(cwd)?;
+            let listen_port = port.or(snapdb.config.proxy_port).unwrap_or(54320);
             let upstream_addr: std::net::SocketAddr = upstream
                 .parse()
                 .map_err(|e| CoreError::Usage(format!("invalid upstream address: {e}")))?;
@@ -959,12 +1009,12 @@ async fn dispatch(
                 }
             });
             eprintln!(
-                "[snapdb] proxy listening on 127.0.0.1:{port} -> {upstream_addr} (watching {})",
+                "[snapdb] proxy listening on 127.0.0.1:{listen_port} -> {upstream_addr} (watching {})",
                 pointer_path.display()
             );
             snapdb_proxy::start_router(
                 snapdb_proxy::ProxyConfig {
-                    listen_port: port,
+                    listen_port,
                     upstream_addr,
                     active_pointer_path: pointer_path,
                     poll_interval: std::time::Duration::from_millis(150),

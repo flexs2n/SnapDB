@@ -165,7 +165,7 @@ snapdb run --ephemeral --fail-on-destructive -- npx prisma migrate dev
 | **DuckDB** | **Beta** | Quiesced `CHECKPOINT` + OS CoW (refuses dirty WAL) | Unit tests (requires `duckdb` CLI on `PATH`) |
 | **MySQL / MariaDB** | **Beta** | Streaming `mysqldump \| mysql` logical clone | Unit tests (requires `mysql` & `mysqldump` on `PATH`) |
 
-> **PostgreSQL active connections:** PostgreSQL forbids `CREATE DATABASE ... TEMPLATE` while any connection is open to the template database. Use `snapdb proxy` for zero-disconnect branch switching, or pass `--force` to `snapdb rewind` to terminate active connections before swapping.
+> **PostgreSQL active connections & TLS:** SnapDB honors `sslmode` (`disable`/`prefer`/`require`/`verify-ca`/`verify-full`). Because PostgreSQL forbids `CREATE DATABASE ... TEMPLATE` while connections are open, run `snapdb init --proxy` + `snapdb proxy` for zero-disconnect branch switching, pass `--quiesce` on `init`/`snapshot`/`branch`/`refresh-base` (terminating active connections with automatic streaming `pg_dump | psql` fallback), or pass `--force` on `rewind`/`reset`.
 
 ---
 
