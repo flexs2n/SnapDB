@@ -34,6 +34,10 @@ inputs:
     description: "Post or update a sticky Markdown diff summary comment on pull requests"
     required: false
     default: "true"
+  fail-on-error:
+    description: "Fail the action step when the migration command or guardrail returns a non-zero exit code"
+    required: false
+    default: "true"
   snapdb-bin:
     description: "Optional path to a preinstalled snapdb binary (skips installer download)"
     required: false
@@ -170,6 +174,7 @@ runs:
         fi
 
     - name: Enforce guardrail exit code
+      if: ${{ inputs.fail-on-error == 'true' }}
       shell: bash
       env:
         EXIT_CODE: ${{ steps.guardrail.outputs.exit_code }}

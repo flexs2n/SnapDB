@@ -142,8 +142,22 @@ jobs:
         run: |
           test "${{ steps.safe_run.outputs.exit-code }}" = "0"
           echo "${{ steps.safe_run.outputs.diff-markdown }}" | grep -q "users"
-      - name: Test destructive migration blocked with exit 6
-        id: bad_run
+      - name: Test destructive migration reports exit code 6
+        id: bad_run_output
+        uses: ./
+        with:
+          snapdb-bin: ${{ github.workspace }}/target/debug/snapdb
+          working-directory: ${{ runner.temp }}/action-fixture
+          command: sqlite3 "$DATABASE_PATH" "DROP TABLE users;"
+          comment-on-pr: "false"
+          fail-on-error: "false"
+      - name: Verify destructive migration exit code and diff
+        shell: bash
+        run: |
+          test "${{ steps.bad_run_output.outputs.exit-code }}" = "6"
+          echo "${{ steps.bad_run_output.outputs.diff-markdown }}" | grep -q "users"
+      - name: Test destructive migration fails action by default
+        id: bad_run_enforced
         continue-on-error: true
         uses: ./
         with:
@@ -151,7 +165,7 @@ jobs:
           working-directory: ${{ runner.temp }}/action-fixture
           command: sqlite3 "$DATABASE_PATH" "DROP TABLE users;"
           comment-on-pr: "false"
-      - name: Verify destructive migration exit code
+      - name: Verify enforced action failed
         shell: bash
         run: |
-          test "${{ steps.bad_run.outputs.exit-code }}" = "6"
+          test "${{ steps.bad_run_enforced.outcome }}" = "failure"
