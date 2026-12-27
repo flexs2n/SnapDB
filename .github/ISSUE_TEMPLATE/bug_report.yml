@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected CLI/MCP behavior in SnapDB
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include `snapdb doctor --json` output so we can reproduce quickly.
+        Never paste database passwords or production credentials.
+  - type: input
+    id: version
+    attributes:
+      label: SnapDB Version
+      description: Output of `snapdb --version`
+      placeholder: "snapdb 1.0.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Database Engine
+      options:
+        - SQLite
+        - PostgreSQL
+        - DuckDB (Beta)
+        - MySQL / MariaDB (Beta)
+        - Multiple / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Filesystem
+      options:
+        - macOS (APFS)
+        - Linux (ext4)
+        - Linux (Btrfs / XFS / ZFS)
+        - Windows (NTFS)
+        - Windows (ReFS Dev Drive)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal sequence of commands to reproduce the issue
+      placeholder: |
+        1. snapdb init --source ...
+        2. git worktree add ...
+        3. snapdb ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead (including exit code)?
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`snapdb doctor --json` Output"
+      description: Paste sanitized output of `snapdb doctor --json`
+      render: json
+    validations:
+      required: false

@@ -4,6 +4,9 @@ All notable changes to SnapDB are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Installers & Package Manifests:** SHA-256-verified one-line installers (`scripts/install.sh`, `scripts/install.ps1`), generated Homebrew formula (`snapdb.rb`) and Scoop manifest (`snapdb.json`), SLSA build provenance attestations (`actions/attest-build-provenance`), and GitHub issue templates.
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

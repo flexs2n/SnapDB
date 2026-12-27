@@ -82,6 +82,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -89,12 +91,98 @@ jobs:
           path: dist
           pattern: release-*
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and package manifests
         shell: bash
         run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          REPO="${GITHUB_REPOSITORY}"
+          BASE="https://github.com/${REPO}/releases/download/${TAG}"
+
           cd dist
           sha256sum snapdb-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          sha_of() {
+            awk -v f="$1" '$2 == f {print $1; exit}' SHA256SUMS.txt
+          }
+
+          SHA_DARWIN_ARM64="$(sha_of "snapdb-${TAG}-aarch64-apple-darwin.tar.gz")"
+          SHA_DARWIN_X64="$(sha_of "snapdb-${TAG}-x86_64-apple-darwin.tar.gz")"
+          SHA_LINUX_ARM64="$(sha_of "snapdb-${TAG}-aarch64-unknown-linux-gnu.tar.gz")"
+          SHA_LINUX_X64="$(sha_of "snapdb-${TAG}-x86_64-unknown-linux-gnu.tar.gz")"
+          SHA_WIN_X64="$(sha_of "snapdb-${TAG}-x86_64-pc-windows-msvc.zip")"
+
+          cat > snapdb.rb <<EOF
+          class Snapdb < Formula
+            desc "Git for your local database — zero-daemon branching, worktree isolation, and migration guardrails"
+            homepage "https://github.com/${REPO}"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "${BASE}/snapdb-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "${BASE}/snapdb-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "${BASE}/snapdb-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "${BASE}/snapdb-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "snapdb"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/snapdb --version")
+            end
+          end
+          EOF
+
+          cat > snapdb.json <<EOF
+          {
+            "version": "${VER}",
+            "description": "Git for your local database — zero-daemon branching, worktree isolation, and migration guardrails",
+            "homepage": "https://github.com/${REPO}",
+            "license": "MIT",
+            "architecture": {
+              "64bit": {
+                "url": "${BASE}/snapdb-${TAG}-x86_64-pc-windows-msvc.zip",
+                "hash": "${SHA_WIN_X64}"
+              }
+            },
+            "bin": "snapdb.exe",
+            "checkver": "github",
+            "autoupdate": {
+              "architecture": {
+                "64bit": {
+                  "url": "https://github.com/${REPO}/releases/download/v\$version/snapdb-v\$version-x86_64-pc-windows-msvc.zip"
+                }
+              }
+            }
+          }
+          EOF
+
+          cp ../scripts/install.sh install.sh
+          cp ../scripts/install.ps1 install.ps1
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/snapdb-*.tar.gz
+            dist/snapdb-*.zip
       - name: Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,3 +192,49 @@ jobs:
             --verify-tag \
             --generate-notes \
             --title "SnapDB ${GITHUB_REF_NAME}"
+      - name: Update Homebrew tap (optional)
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "TAP_GITHUB_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          OWNER="${GITHUB_REPOSITORY_OWNER}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/snapdb.rb tap/Formula/snapdb.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/snapdb.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "snapdb ${TAG}"
+            git push
+          fi
+      - name: Update Scoop bucket (optional)
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "TAP_GITHUB_TOKEN not configured; skipping Scoop bucket update."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          OWNER="${GITHUB_REPOSITORY_OWNER}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/scoop-bucket.git" bucket
+          mkdir -p bucket/bucket
+          cp dist/snapdb.json bucket/bucket/snapdb.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/snapdb.json
+          if ! git diff --cached --quiet; then
+            git commit -m "snapdb ${TAG}"
+            git push
+          fi

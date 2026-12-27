@@ -120,11 +120,22 @@ Git isolates source code effortlessly across branches and parallel worktrees—y
 
 ## Install
 
-### Prebuilt Binaries
+### Shell (macOS & Linux)
 
-Download the latest stripped binary and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/flexs2n/SnapDB/releases) (Linux `x86_64`/`aarch64`, macOS Intel/Apple Silicon, Windows `x86_64`).
+```bash
+curl -LsSf https://github.com/flexs2n/SnapDB/releases/latest/download/install.sh | sh
+```
 
-### From Source (Rust 1.98+)
+### PowerShell (Windows)
+
+```powershell
+irm https://github.com/flexs2n/SnapDB/releases/latest/download/install.ps1 | iex
+```
+
+### Package Managers & Prebuilt Binaries
+
+- **Prebuilt binaries + SLSA provenance:** Download directly from [GitHub Releases](https://github.com/flexs2n/SnapDB/releases) (Linux `x86_64`/`aarch64`, macOS Intel/Apple Silicon, Windows `x86_64`) with `SHA256SUMS.txt`, Homebrew formula (`snapdb.rb`), and Scoop manifest (`snapdb.json`).
+- **From source (Rust 1.98+):**
 
 ```bash
 cargo install --git https://github.com/flexs2n/SnapDB.git snapdb-cli
