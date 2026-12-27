@@ -11,7 +11,7 @@ pub mod pointers;
 pub mod rewind;
 
 pub use catalog::{BranchRecord, Catalog, OpJournalRecord, SnapshotRecord, WorktreeRecord};
-pub use config::RepoConfig;
+pub use config::{RepoConfig, TeamManifest};
 pub use error::{
     CoreError, EXIT_CRASH_RECOVERY, EXIT_DIFF_ASSERT_FAILED, EXIT_LOCK_BLOCKED, EXIT_OK,
     EXIT_REMOTE_GUARD, EXIT_RUNTIME_ERR, EXIT_USAGE_ERR,

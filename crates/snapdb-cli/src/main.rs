@@ -252,6 +252,11 @@ enum Commands {
             help = "Terminate active connections on the source database (with logical fallback) if blocking base refresh"
         )]
         quiesce: bool,
+        #[arg(
+            long,
+            help = "Run 'seed_cmd' from .snapdb.toml against a temporary clone before capturing the refreshed base snapshot"
+        )]
+        reseed: bool,
     },
     #[command(
         about = "Promote a feature DB branch into the protected main branch with automatic backup"
@@ -306,6 +311,16 @@ enum Commands {
             help = "Allow export to proceed even if PII scanner reports warnings"
         )]
         allow_pii_warnings: bool,
+        #[arg(
+            long,
+            help = "Encrypt the .snap bundle using Argon2id + ChaCha20-Poly1305 (reads passphrase from --passphrase-env or SNAPDB_BUNDLE_PASSPHRASE)"
+        )]
+        encrypt: bool,
+        #[arg(
+            long,
+            help = "Environment variable holding the encryption passphrase (implies --encrypt)"
+        )]
+        passphrase_env: Option<String>,
     },
     #[command(about = "Import and verify a .snap archive into a new DB branch")]
     Import {
@@ -317,6 +332,11 @@ enum Commands {
             help = "Name of the DB branch to create"
         )]
         branch: String,
+        #[arg(
+            long,
+            help = "Environment variable holding the decryption passphrase (defaults to SNAPDB_BUNDLE_PASSPHRASE if set)"
+        )]
+        passphrase_env: Option<String>,
     },
     #[command(about = "Run a local loopback PostgreSQL router that tracks active branch switches")]
     Proxy {
@@ -807,9 +827,12 @@ async fn dispatch(
         Commands::RefreshBase {
             from_active,
             quiesce,
+            reseed,
         } => {
             let snapdb = SnapDb::open(cwd)?;
-            let res = snapdb.refresh_base_quiesced(from_active, quiesce).await?;
+            let res = snapdb
+                .refresh_base_with_options(from_active, quiesce, reseed)
+                .await?;
             if as_json {
                 print_json_ok("refresh-base", &res);
             } else {
@@ -921,57 +944,124 @@ async fn dispatch(
             policy,
             no_anonymize,
             allow_pii_warnings,
+            encrypt,
+            passphrase_env,
         } => {
             let snapdb = SnapDb::open(cwd)?;
-            if snapdb.config.engine != "sqlite" {
-                return Err(CoreError::Usage(
-                    "snapdb export currently supports sqlite branches".to_string(),
-                ));
-            }
+            let passphrase = resolve_export_passphrase(encrypt, passphrase_env.as_deref())?;
             let (_, storage_ref) = snapdb.active_storage_ref()?;
-            let report = snapdb_anonymize::export_sqlite_bundle(
-                std::path::Path::new(&storage_ref),
-                &output,
-                policy.as_deref(),
-                no_anonymize,
-                allow_pii_warnings,
-            )
-            .map_err(|e| CoreError::Usage(e.to_string()))?;
+            let report = match snapdb.config.engine.as_str() {
+                "sqlite" => snapdb_anonymize::export_sqlite_bundle_with_passphrase(
+                    std::path::Path::new(&storage_ref),
+                    &output,
+                    policy.as_deref(),
+                    no_anonymize,
+                    allow_pii_warnings,
+                    passphrase.as_deref().map(String::as_str),
+                )
+                .map_err(|e| CoreError::Usage(e.to_string()))?,
+                "postgres" => {
+                    let base_dsn = snapdb.postgres_base_dsn().ok_or_else(|| {
+                        CoreError::Usage(
+                            "postgres DATABASE_URL missing from environment".to_string(),
+                        )
+                    })?;
+                    snapdb_anonymize::export_postgres_bundle(
+                        base_dsn,
+                        &storage_ref,
+                        &output,
+                        policy.as_deref(),
+                        no_anonymize,
+                        allow_pii_warnings,
+                        passphrase.as_deref().map(String::as_str),
+                    )
+                    .await
+                    .map_err(|e| CoreError::Usage(e.to_string()))?
+                }
+                other => {
+                    return Err(CoreError::Usage(format!(
+                        "snapdb export supports sqlite and postgres repositories (found '{other}')"
+                    )));
+                }
+            };
             let _ = events.emit(
                 "bundle.exported",
                 &snapdb.git.worktree_id,
-                json!({ "output": report.output_path, "anonymized": report.manifest.anonymized }),
+                json!({
+                    "output": report.output_path,
+                    "anonymized": report.manifest.anonymized,
+                    "encrypted": report.manifest.encrypted
+                }),
             );
             if as_json {
                 print_json_ok("export", &report);
             } else {
                 println!(
-                    "Exported {} (anonymized={}, bytes={})",
-                    report.output_path, report.manifest.anonymized, report.manifest.size_bytes
+                    "Exported {} (engine={}, anonymized={}, encrypted={}, bytes={})",
+                    report.output_path,
+                    report.manifest.engine,
+                    report.manifest.anonymized,
+                    report.manifest.encrypted,
+                    report.manifest.size_bytes
                 );
             }
             Ok(EXIT_OK)
         }
-        Commands::Import { file, branch } => {
+        Commands::Import {
+            file,
+            branch,
+            passphrase_env,
+        } => {
             let snapdb = SnapDb::open(cwd)?;
-            if snapdb.config.engine != "sqlite" {
-                return Err(CoreError::Usage(
-                    "snapdb import currently supports sqlite repositories".to_string(),
-                ));
-            }
-            let scratch = tempfile::tempdir()?;
-            let staged = scratch.path().join("imported.sqlite");
-            let manifest = snapdb_anonymize::import_sqlite_bundle(&file, &staged)
-                .map_err(|e| CoreError::Usage(e.to_string()))?;
-            if manifest.engine != snapdb.config.engine {
-                return Err(CoreError::Usage(format!(
-                    "bundle engine '{}' does not match repository engine '{}'",
-                    manifest.engine, snapdb.config.engine
-                )));
-            }
-            let imported_branch = snapdb
-                .import_snapshot_into_branch(&staged, &branch, None)
-                .await?;
+            let passphrase = resolve_import_passphrase(passphrase_env.as_deref())?;
+            let (imported_branch, manifest) = match snapdb.config.engine.as_str() {
+                "sqlite" => {
+                    let scratch = tempfile::tempdir()?;
+                    let staged = scratch.path().join("imported.sqlite");
+                    let manifest = snapdb_anonymize::import_sqlite_bundle_with_passphrase(
+                        &file,
+                        &staged,
+                        passphrase.as_deref().map(String::as_str),
+                    )
+                    .map_err(|e| CoreError::Usage(e.to_string()))?;
+                    if manifest.engine != snapdb.config.engine {
+                        return Err(CoreError::Usage(format!(
+                            "bundle engine '{}' does not match repository engine '{}'",
+                            manifest.engine, snapdb.config.engine
+                        )));
+                    }
+                    let imported = snapdb
+                        .import_snapshot_into_branch(&staged, &branch, None)
+                        .await?;
+                    (imported, manifest)
+                }
+                "postgres" => {
+                    let base_dsn = snapdb.postgres_base_dsn().ok_or_else(|| {
+                        CoreError::Usage(
+                            "postgres DATABASE_URL missing from environment".to_string(),
+                        )
+                    })?;
+                    let (manifest, staging_db) =
+                        snapdb_anonymize::restore_postgres_bundle_to_temp_db(
+                            &file,
+                            base_dsn,
+                            passphrase.as_deref().map(String::as_str),
+                        )
+                        .await
+                        .map_err(|e| CoreError::Usage(e.to_string()))?;
+                    let import_res = snapdb
+                        .import_storage_into_branch(&staging_db, &branch, None)
+                        .await;
+                    let _ = snapdb_anonymize::drop_temp_postgres_db(base_dsn, &staging_db).await;
+                    let imported = import_res?;
+                    (imported, manifest)
+                }
+                other => {
+                    return Err(CoreError::Usage(format!(
+                        "snapdb import supports sqlite and postgres repositories (found '{other}')"
+                    )));
+                }
+            };
             let _ = events.emit(
                 "bundle.imported",
                 &snapdb.git.worktree_id,
@@ -1090,6 +1180,46 @@ async fn dispatch(
             }
         },
     }
+}
+
+fn resolve_export_passphrase(
+    encrypt: bool,
+    passphrase_env: Option<&str>,
+) -> Result<Option<zeroize::Zeroizing<String>>, CoreError> {
+    if !encrypt && passphrase_env.is_none() {
+        return Ok(None);
+    }
+    let var_name = passphrase_env.unwrap_or("SNAPDB_BUNDLE_PASSPHRASE");
+    let val = std::env::var(var_name).map_err(|_| {
+        CoreError::Usage(format!(
+            "encryption requested, but environment variable '{var_name}' is not set"
+        ))
+    })?;
+    if val.is_empty() {
+        return Err(CoreError::Usage(format!(
+            "passphrase environment variable '{var_name}' must not be empty"
+        )));
+    }
+    Ok(Some(zeroize::Zeroizing::new(val)))
+}
+
+fn resolve_import_passphrase(
+    passphrase_env: Option<&str>,
+) -> Result<Option<zeroize::Zeroizing<String>>, CoreError> {
+    if let Some(var_name) = passphrase_env {
+        let val = std::env::var(var_name).map_err(|_| {
+            CoreError::Usage(format!(
+                "passphrase environment variable '{var_name}' is not set"
+            ))
+        })?;
+        return Ok(Some(zeroize::Zeroizing::new(val)));
+    }
+    if let Ok(val) = std::env::var("SNAPDB_BUNDLE_PASSPHRASE")
+        && !val.is_empty()
+    {
+        return Ok(Some(zeroize::Zeroizing::new(val)));
+    }
+    Ok(None)
 }
 
 fn current_exe_str() -> String {

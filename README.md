@@ -114,7 +114,7 @@ Git isolates source code effortlessly across branches and parallel worktrees—y
 - **Schema + Row Diffs:** Inspect exact DDL changes and primary-key row deltas in terminal, Markdown, JSON, or dialect-aware SQL patches.
 - **Crash-Safe Rewinds:** Checkpoint before risky work and roll back cleanly with active-connection checks and deterministic recovery.
 - **Built for AI Coding Agents:** Versioned `--json` envelopes, deterministic exit codes (`0`–`6`), `snapdb init --agent`, and a zero-network stdio MCP server (`snapdb mcp`).
-- **PII-Safe Bug-Repro Bundles:** Export scrubbed, compressed, integrity-verified `.snap` archives (`snapdb export` / `snapdb import`) to share exact bug states safely.
+- **PII-Safe & Encrypted Bug-Repro Bundles:** Export scrubbed, optionally encrypted (`Argon2id` + `ChaCha20-Poly1305`), `BLAKE3`-verified `.snap` archives for SQLite and PostgreSQL (`snapdb export` / `snapdb import`).
 
 ---
 
@@ -220,12 +220,12 @@ Exposed read-only MCP resources: `snapdb://active`, `snapdb://schema/current`, `
 | `snapdb status [--verify]` / `snapdb list` / `snapdb log` | Inspect active binding, branches, disk usage, and checkpoint timeline |
 | `snapdb diff [base] [target]` | DDL + bounded keyset PK row diff (`--json`, `--markdown`, `--sql`, `--fail-on-destructive`) |
 | `snapdb snapshot [label]` / `snapshot delete <id>` / `rewind [label] [--force]` | Capture/delete checkpoints and perform crash-safe rollback |
-| `snapdb reset [--force]` / `snapdb refresh-base` / `snapdb promote` | Reset branch, refresh stale base, or promote branch to `main` |
+| `snapdb reset [--force]` / `snapdb refresh-base [--reseed]` / `snapdb promote` | Reset branch, refresh/reseed base from `.snapdb.toml`, or promote branch to `main` |
 | `snapdb prune [--all]` / `snapdb gc` / `snapdb recover` | Prune stale worktrees & deleted Git branches / GC expired auto-snapshots / recover interrupted ops |
 | `snapdb env [--format sh\|powershell\|dotenv\|json]` | Emit shell-ready DB connection variables for the active branch |
 | `snapdb hook install` | Install or repair the idempotent `post-checkout` Git hook |
 | `snapdb mcp [--repo <path>]` | Start the zero-network stdio MCP server |
-| `snapdb export --output <file.snap> --policy <yaml>` / `import <file.snap>` | Export/import anonymized, `BLAKE3`-verified `.snap` bundles |
+| `snapdb export --output <file.snap> --policy <yaml> [--encrypt]` / `import <file.snap>` | Export/import anonymized, optionally encrypted, `BLAKE3`-verified SQLite/Postgres `.snap` bundles |
 | `snapdb proxy [--port 54320] [--upstream 127.0.0.1:5432]` | Opt-in loopback TCP router with Postgres `StartupMessage` rewriting |
 | `snapdb ci run --workers <n> -- <cmd>` | Mint isolated ephemeral DB branches per parallel CI worker |
 | `snapdb ui` | Interactive `ratatui` branch, snapshot, and diff viewer |
@@ -283,6 +283,6 @@ flowchart TB
 - **Zero Credential Persistence:** Passwords are never written to `config.toml`, `meta.db`, `--json`, or `.snap` bundles; transient credentials are wrapped in `zeroize::Zeroizing<String>`.
 - **Zero Telemetry & Zero Cloud:** No accounts, no outbound HTTP requests, no embedded LLM calls.
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting, [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines, and [CHANGELOG.md](CHANGELOG.md) for release notes.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting, [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines, [docs/benchmarks.md](docs/benchmarks.md) for performance numbers, and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 Licensed under the [MIT License](LICENSE).

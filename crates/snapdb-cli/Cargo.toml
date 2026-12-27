@@ -27,6 +27,7 @@ snapdb-proxy = { path = "../snapdb-proxy" }
 snapdb-tui = { path = "../snapdb-tui" }
 tempfile.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

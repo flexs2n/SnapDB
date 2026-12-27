@@ -497,6 +497,11 @@ fn build_tls_connector(mode: PostgresSslMode) -> Result<MakeTlsConnector, Engine
     Ok(MakeTlsConnector::new(connector))
 }
 
+pub async fn connect_dsn(dsn: &str) -> Result<Client, EngineError> {
+    validate_local_dsn(dsn)?;
+    connect_raw(dsn).await
+}
+
 async fn connect_raw(dsn: &str) -> Result<Client, EngineError> {
     let mode = parse_ssl_mode(dsn);
     if mode == PostgresSslMode::Disable {

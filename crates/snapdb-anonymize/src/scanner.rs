@@ -27,7 +27,7 @@ pub fn scan_sqlite_for_pii(conn: &Connection) -> Result<Vec<PiiFinding>, Anonymi
     Ok(findings)
 }
 
-fn compile_patterns() -> Vec<(&'static str, Regex)> {
+pub(crate) fn compile_patterns() -> Vec<(&'static str, Regex)> {
     vec![
         (
             "email",
@@ -51,6 +51,10 @@ fn compile_patterns() -> Vec<(&'static str, Regex)> {
     ]
 }
 
+pub(crate) fn compile_synthetic_email() -> Regex {
+    Regex::new(r"(?i)^user_[0-9a-f]{10}@example\.invalid$").expect("synthetic email regex")
+}
+
 fn scan_column(
     conn: &Connection,
     table: &str,
@@ -71,8 +75,7 @@ fn scan_column(
         .query([])
         .map_err(|e| AnonymizeError::Database(e.to_string()))?;
 
-    let synthetic_email =
-        Regex::new(r"(?i)^user_[0-9a-f]{10}@example\.invalid$").expect("synthetic email regex");
+    let synthetic_email = compile_synthetic_email();
     let mut counts = vec![0usize; patterns.len()];
     while let Some(row) = rows
         .next()

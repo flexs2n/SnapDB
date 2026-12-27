@@ -1,5 +1,7 @@
 pub mod bundle;
+pub mod crypto;
 pub mod policy;
+pub mod postgres;
 pub mod scanner;
 
 use std::fs;
@@ -13,8 +15,15 @@ use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use thiserror::Error;
 
-pub use bundle::{BundleManifest, pack_snap_archive, unpack_and_verify_snap};
+pub use bundle::{
+    BundleManifest, pack_snap_archive, pack_snap_archive_with_options, unpack_and_verify_snap,
+    unpack_and_verify_snap_with_options,
+};
 pub use policy::{AnonymizePolicy, ColumnRule, TablePolicy, load_policy};
+pub use postgres::{
+    drop_temp_postgres_db, export_postgres_bundle, import_postgres_bundle,
+    restore_postgres_bundle_to_temp_db,
+};
 pub use scanner::{PiiFinding, scan_sqlite_for_pii};
 
 #[derive(Debug, Error)]
@@ -31,6 +40,14 @@ pub enum AnonymizeError {
     UnredactedPii { count: usize, details: String },
     #[error("checksum mismatch on .snap import (expected {expected}, got {actual})")]
     ChecksumMismatch { expected: String, actual: String },
+    #[error(
+        "bundle is encrypted; set passphrase environment variable (e.g. --passphrase-env SNAPDB_BUNDLE_PASSPHRASE)"
+    )]
+    PassphraseRequired,
+    #[error("failed to decrypt .snap bundle (wrong passphrase or corrupted archive)")]
+    DecryptionFailed,
+    #[error("encryption error: {0}")]
+    Crypto(String),
     #[error("archive error: {0}")]
     Archive(String),
     #[error("database error: {0}")]
@@ -52,6 +69,24 @@ pub fn export_sqlite_bundle(
     policy_path: Option<&Path>,
     no_anonymize: bool,
     allow_pii_warnings: bool,
+) -> Result<ExportReport, AnonymizeError> {
+    export_sqlite_bundle_with_passphrase(
+        source_db,
+        out_path,
+        policy_path,
+        no_anonymize,
+        allow_pii_warnings,
+        None,
+    )
+}
+
+pub fn export_sqlite_bundle_with_passphrase(
+    source_db: &Path,
+    out_path: &Path,
+    policy_path: Option<&Path>,
+    no_anonymize: bool,
+    allow_pii_warnings: bool,
+    passphrase: Option<&str>,
 ) -> Result<ExportReport, AnonymizeError> {
     if policy_path.is_none() && !no_anonymize {
         return Err(AnonymizeError::PolicyRequired);
@@ -93,11 +128,13 @@ pub fn export_sqlite_bundle(
         engine: "sqlite".to_string(),
         blake3_digest: digest,
         anonymized,
+        encrypted: passphrase.is_some(),
+        payload_file: Some("db.sqlite".to_string()),
         size_bytes,
         created_at: now_epoch_ms(),
     };
 
-    pack_snap_archive(&staged_db, &manifest, out_path)?;
+    pack_snap_archive_with_options(&staged_db, "db.sqlite", &manifest, out_path, passphrase)?;
 
     Ok(ExportReport {
         output_path: out_path.to_string_lossy().into_owned(),
@@ -110,7 +147,15 @@ pub fn import_sqlite_bundle(
     in_path: &Path,
     dest_db_path: &Path,
 ) -> Result<BundleManifest, AnonymizeError> {
-    unpack_and_verify_snap(in_path, dest_db_path)
+    import_sqlite_bundle_with_passphrase(in_path, dest_db_path, None)
+}
+
+pub fn import_sqlite_bundle_with_passphrase(
+    in_path: &Path,
+    dest_db_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<BundleManifest, AnonymizeError> {
+    unpack_and_verify_snap_with_options(in_path, dest_db_path, Some("db.sqlite"), passphrase)
 }
 
 fn copy_sqlite_online(src: &Path, dst: &Path) -> Result<(), AnonymizeError> {
@@ -315,7 +360,7 @@ fn list_primary_key_columns(conn: &Connection, table: &str) -> Result<Vec<String
     Ok(pk_entries.into_iter().map(|(_, name)| name).collect())
 }
 
-fn transform_value(rule: ColumnRule, salt: &str, raw: &str) -> String {
+pub(crate) fn transform_value(rule: ColumnRule, salt: &str, raw: &str) -> String {
     match rule {
         ColumnRule::HashBlake3Salted => hash_salted(salt, raw),
         ColumnRule::FakerEmail => {
@@ -326,7 +371,7 @@ fn transform_value(rule: ColumnRule, salt: &str, raw: &str) -> String {
     }
 }
 
-fn generate_random_salt() -> String {
+pub(crate) fn generate_random_salt() -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&ulid::Ulid::new().to_bytes());
     hasher.update(&ulid::Ulid::new().to_bytes());
@@ -341,7 +386,7 @@ fn hash_salted(salt: &str, value: &str) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -421,5 +466,72 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("notes.body"), "missing column detail: {msg}");
         assert!(msg.contains("ssn"), "missing ssn detail: {msg}");
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_snap_bundle_and_rejects_wrong_passphrase() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("src.sqlite");
+        {
+            let conn = Connection::open(&db).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+                 INSERT INTO items VALUES (1, 'hello');",
+            )
+            .expect("seed");
+        }
+
+        let out = dir.path().join("enc.snap");
+        let report = export_sqlite_bundle_with_passphrase(
+            &db,
+            &out,
+            None,
+            true,
+            false,
+            Some("correct-horse-battery-staple"),
+        )
+        .expect("encrypted export");
+        assert!(report.manifest.encrypted);
+
+        let raw = fs::read(&out).expect("read");
+        assert!(crypto::is_encrypted(&raw));
+
+        let imp_missing = dir.path().join("missing.sqlite");
+        let err = import_sqlite_bundle_with_passphrase(&out, &imp_missing, None)
+            .expect_err("must require passphrase");
+        assert!(matches!(err, AnonymizeError::PassphraseRequired));
+
+        let imp_wrong = dir.path().join("wrong.sqlite");
+        let err = import_sqlite_bundle_with_passphrase(&out, &imp_wrong, Some("wrong-pass"))
+            .expect_err("must reject wrong passphrase");
+        assert!(matches!(err, AnonymizeError::DecryptionFailed));
+
+        let imp_ok = dir.path().join("ok.sqlite");
+        let manifest = import_sqlite_bundle_with_passphrase(
+            &out,
+            &imp_ok,
+            Some("correct-horse-battery-staple"),
+        )
+        .expect("decrypt and import");
+        assert!(manifest.encrypted);
+        let label: String = Connection::open(&imp_ok)
+            .expect("open imp")
+            .query_row("SELECT label FROM items WHERE id = 1", [], |r| r.get(0))
+            .expect("row");
+        assert_eq!(label, "hello");
+
+        let mut tampered = raw;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        let bad_file = dir.path().join("tampered.snap");
+        fs::write(&bad_file, tampered).expect("write tampered");
+        let imp_tampered = dir.path().join("tampered.sqlite");
+        let err = import_sqlite_bundle_with_passphrase(
+            &bad_file,
+            &imp_tampered,
+            Some("correct-horse-battery-staple"),
+        )
+        .expect_err("must reject tampered ciphertext");
+        assert!(matches!(err, AnonymizeError::DecryptionFailed));
     }
 }

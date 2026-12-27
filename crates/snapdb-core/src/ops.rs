@@ -22,7 +22,7 @@ use ulid::Ulid;
 
 use crate::CoreError;
 use crate::catalog::{BranchRecord, Catalog, SnapshotRecord, now_epoch_ms};
-use crate::config::RepoConfig;
+use crate::config::{RepoConfig, TeamManifest};
 use crate::git::{
     GitContext, compute_migration_hash, compute_repo_short_id, ensure_gitignore_entry,
     install_post_checkout_hook, is_post_checkout_hook_installed, list_active_worktrees,
@@ -242,11 +242,22 @@ impl SnapDb {
             }
         });
 
+        let manifest = TeamManifest::load_optional(&git.worktree_root)?;
+        let requested_engine = opts
+            .engine
+            .or_else(|| manifest.as_ref().and_then(|m| m.engine.clone()));
+        let requested_env_file = opts
+            .env_file
+            .or_else(|| manifest.as_ref().and_then(|m| m.env_file.clone()));
+        let requested_proxy_port = opts
+            .proxy_port
+            .or_else(|| manifest.as_ref().and_then(|m| m.proxy_port));
+
         let (engine_name, source_ref, env_var_name, env_url_scheme) =
-            resolve_init_source(&git.worktree_root, opts.engine, opts.source_ref)?;
+            resolve_init_source(&git.worktree_root, requested_engine, opts.source_ref)?;
         validate_local_dsn(&source_ref)?;
 
-        if opts.proxy_port.is_some() && engine_name != "postgres" {
+        if requested_proxy_port.is_some() && engine_name != "postgres" {
             return Err(CoreError::Usage(format!(
                 "--proxy is only supported for postgres repositories (detected engine '{engine_name}')"
             )));
@@ -254,19 +265,29 @@ impl SnapDb {
 
         let docker_postgres =
             engine_name == "postgres" && detect_docker_compose_postgres(&git.worktree_root);
-        let migration_paths = detect_migration_paths(&git.worktree_root);
+        let migration_paths = manifest
+            .as_ref()
+            .and_then(|m| m.migration_paths.clone())
+            .unwrap_or_else(|| detect_migration_paths(&git.worktree_root));
         let config = RepoConfig {
             engine: engine_name.clone(),
             source_ref: sanitize_source_for_config(&engine_name, &source_ref, &git.worktree_root)?,
             env_var_name,
             env_url_scheme,
-            managed_env_file: opts.env_file.clone(),
-            max_diff_rows: 100_000,
-            retention_auto_snapshots: 10,
+            managed_env_file: requested_env_file,
+            max_diff_rows: manifest
+                .as_ref()
+                .and_then(|m| m.max_diff_rows)
+                .unwrap_or(100_000),
+            retention_auto_snapshots: manifest
+                .as_ref()
+                .and_then(|m| m.retention_auto_snapshots)
+                .unwrap_or(10),
             pg_file_copy_method: None,
-            proxy_port: opts.proxy_port,
+            proxy_port: requested_proxy_port,
             docker_postgres,
             migration_paths,
+            seed_cmd: manifest.and_then(|m| m.seed_cmd),
         };
         config.save(&git.snapdb_dir.join("config.toml"))?;
 
@@ -761,7 +782,8 @@ impl SnapDb {
     }
 
     pub async fn refresh_base(&self, from_active: bool) -> Result<RefreshBaseResult, CoreError> {
-        self.refresh_base_quiesced(from_active, false).await
+        self.refresh_base_with_options(from_active, false, false)
+            .await
     }
 
     pub async fn refresh_base_quiesced(
@@ -769,8 +791,114 @@ impl SnapDb {
         from_active: bool,
         quiesce: bool,
     ) -> Result<RefreshBaseResult, CoreError> {
+        self.refresh_base_with_options(from_active, quiesce, false)
+            .await
+    }
+
+    pub async fn refresh_base_with_options(
+        &self,
+        from_active: bool,
+        quiesce: bool,
+        reseed: bool,
+    ) -> Result<RefreshBaseResult, CoreError> {
         let _lock = RepoLock::acquire(&self.git.snapdb_dir)?;
         ensure_no_incomplete_ops(&self.catalog)?;
+
+        if reseed {
+            let live_manifest = TeamManifest::load_optional(&self.git.worktree_root)?;
+            let seed_cmd = live_manifest
+                .and_then(|m| m.seed_cmd)
+                .or_else(|| self.config.seed_cmd.clone())
+                .ok_or_else(|| {
+                    CoreError::Usage(
+                        "refresh-base --reseed requires 'seed_cmd' in .snapdb.toml".to_string(),
+                    )
+                })?;
+            let (program, args) = seed_cmd.split_first().ok_or_else(|| {
+                CoreError::Usage("'seed_cmd' in .snapdb.toml must not be empty".to_string())
+            })?;
+
+            let origin_ref = if from_active {
+                self.active_branch()?.storage_ref
+            } else {
+                self.resolve_configured_source_ref()?
+            };
+            let temp_snap_id = format!("eph_seed_s_{}", Ulid::new().to_string().to_lowercase());
+            let temp_snap_ref =
+                build_snapshot_storage_ref(&self.git, &self.config.engine, &temp_snap_id);
+            let temp_branch_id = format!("eph_seed_b_{}", Ulid::new().to_string().to_lowercase());
+            let temp_branch_ref =
+                build_branch_storage_ref(&self.git, &self.config.engine, &temp_branch_id);
+
+            let fs_cap = self.fs_capability()?;
+            let seed_snap = self
+                .engine
+                .create_snapshot_quiesced(&origin_ref, &temp_snap_ref, quiesce)
+                .await?;
+            let seed_branch = self
+                .engine
+                .create_branch(&seed_snap.storage_ref, &temp_branch_ref, &fs_cap)
+                .await?;
+
+            let env_val = format_env_value_direct(
+                &self.config,
+                &seed_branch.storage_ref,
+                self.pg_dsn_guard.as_ref().map(CredentialGuard::expose),
+            )?;
+
+            let run_res = execute_child_command(
+                program,
+                args,
+                &self.git.worktree_root,
+                &self.config.env_var_name,
+                &env_val,
+                false,
+            );
+            let snap_id = format!("snap_{}", Ulid::new().to_string().to_lowercase());
+            let dest_ref = build_snapshot_storage_ref(&self.git, &self.config.engine, &snap_id);
+            let final_res = match run_res {
+                Ok((0, _, _)) => self
+                    .engine
+                    .create_snapshot(&seed_branch.storage_ref, &dest_ref)
+                    .await
+                    .map_err(CoreError::from),
+                Ok((code, _, _)) => Err(CoreError::Usage(format!(
+                    "seed_cmd exited with non-zero status {code}"
+                ))),
+                Err(e) => Err(e),
+            };
+
+            let _ = self.engine.drop_storage(&seed_branch.storage_ref).await;
+            let _ = self.engine.drop_storage(&seed_snap.storage_ref).await;
+            let receipt = final_res?;
+
+            let migration_hash =
+                compute_migration_hash(&self.git.worktree_root, &self.config.migration_paths);
+            let record = SnapshotRecord {
+                snapshot_id: snap_id.clone(),
+                label: Some("base".to_string()),
+                kind: "base".to_string(),
+                branch_id: None,
+                engine: self.config.engine.clone(),
+                storage_ref: receipt.storage_ref,
+                git_commit_sha: self.git.head_sha.clone(),
+                migration_hash: migration_hash.clone(),
+                summary_json: Some("reseeded base snapshot".to_string()),
+                blake3_digest: receipt.blake3_digest,
+                size_bytes: receipt.size_bytes,
+                verified: receipt.verified,
+                created_at: now_epoch_ms(),
+            };
+            self.catalog.insert_snapshot(&record)?;
+
+            return Ok(RefreshBaseResult {
+                snapshot_id: snap_id,
+                source_ref: origin_ref,
+                migration_hash,
+                size_bytes: receipt.size_bytes,
+            });
+        }
+
         let source_ref = if from_active {
             self.active_branch()?.storage_ref
         } else {
@@ -940,16 +1068,30 @@ impl SnapDb {
         Ok((branch.name, branch.storage_ref))
     }
 
+    pub fn postgres_base_dsn(&self) -> Option<&str> {
+        self.pg_dsn_guard.as_ref().map(CredentialGuard::expose)
+    }
+
     pub async fn import_snapshot_into_branch(
         &self,
         imported_file: &Path,
         branch_name: &str,
         label: Option<String>,
     ) -> Result<BranchRecord, CoreError> {
+        self.import_storage_into_branch(&imported_file.to_string_lossy(), branch_name, label)
+            .await
+    }
+
+    pub async fn import_storage_into_branch(
+        &self,
+        source_storage_ref: &str,
+        branch_name: &str,
+        label: Option<String>,
+    ) -> Result<BranchRecord, CoreError> {
         ensure_no_incomplete_ops(&self.catalog)?;
         let snap = self
             .capture_snapshot_from(
-                &imported_file.to_string_lossy(),
+                source_storage_ref,
                 None,
                 label.or_else(|| Some(format!("import-{branch_name}"))),
                 "manual",

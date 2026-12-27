@@ -7,6 +7,7 @@ All notable changes to SnapDB are documented in this file.
 ### Added
 - **Installers & Package Manifests:** SHA-256-verified one-line installers (`scripts/install.sh`, `scripts/install.ps1`), generated Homebrew formula (`snapdb.rb`) and Scoop manifest (`snapdb.json`), SLSA build provenance attestations (`actions/attest-build-provenance`), and GitHub issue templates.
 - **PostgreSQL Tier-1++ Ergonomics & Diff Performance:** Native TLS/SSL support (`sslmode=disable|allow|prefer|require|verify-ca|verify-full` + `PGSSLMODE`), `snapdb init --proxy [--proxy-port]` for zero-disconnect routing, `--quiesce` (with streaming `pg_dump | psql` fallback on busy connection pools) for `init`/`snapshot`/`branch`/`refresh-base`, and persistent single-connection `ReadSession` diffing for SQLite and PostgreSQL.
+- **Team Manifest, Encrypted Cross-Engine `.snap` Bundles & Benchmarks:** Checked-in non-secret `.snapdb.toml` manifest with `seed_cmd` + `snapdb refresh-base --reseed`, authenticated `SNAPENC1` bundle encryption (`Argon2id` + `ChaCha20-Poly1305` via `--encrypt` / `--passphrase-env`), PostgreSQL `.snap` export/import (`pg_dump`/`pg_restore` + `ctid` scrubbing + regex PII scan), and reproducible `lifecycle_bench` suite (`docs/benchmarks.md`).
 
 ## [1.0.0] - 2026-12-19
 
