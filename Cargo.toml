@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -44,18 +44,18 @@ rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
-snapdb-anonymize = { version = "1.0.0", path = "crates/snapdb-anonymize" }
-snapdb-core = { version = "1.0.0", path = "crates/snapdb-core" }
-snapdb-cow = { version = "1.0.0", path = "crates/snapdb-cow" }
-snapdb-diff = { version = "1.0.0", path = "crates/snapdb-diff" }
-snapdb-engine = { version = "1.0.0", path = "crates/snapdb-engine" }
-snapdb-engine-duckdb = { version = "1.0.0", path = "crates/snapdb-engine-duckdb" }
-snapdb-engine-mysql = { version = "1.0.0", path = "crates/snapdb-engine-mysql" }
-snapdb-engine-postgres = { version = "1.0.0", path = "crates/snapdb-engine-postgres" }
-snapdb-engine-sqlite = { version = "1.0.0", path = "crates/snapdb-engine-sqlite" }
-snapdb-mcp = { version = "1.0.0", path = "crates/snapdb-mcp" }
-snapdb-proxy = { version = "1.0.0", path = "crates/snapdb-proxy" }
-snapdb-tui = { version = "1.0.0", path = "crates/snapdb-tui" }
+snapdb-anonymize = { version = "1.1.0", path = "crates/snapdb-anonymize" }
+snapdb-core = { version = "1.1.0", path = "crates/snapdb-core" }
+snapdb-cow = { version = "1.1.0", path = "crates/snapdb-cow" }
+snapdb-diff = { version = "1.1.0", path = "crates/snapdb-diff" }
+snapdb-engine = { version = "1.1.0", path = "crates/snapdb-engine" }
+snapdb-engine-duckdb = { version = "1.1.0", path = "crates/snapdb-engine-duckdb" }
+snapdb-engine-mysql = { version = "1.1.0", path = "crates/snapdb-engine-mysql" }
+snapdb-engine-postgres = { version = "1.1.0", path = "crates/snapdb-engine-postgres" }
+snapdb-engine-sqlite = { version = "1.1.0", path = "crates/snapdb-engine-sqlite" }
+snapdb-mcp = { version = "1.1.0", path = "crates/snapdb-mcp" }
+snapdb-proxy = { version = "1.1.0", path = "crates/snapdb-proxy" }
+snapdb-tui = { version = "1.1.0", path = "crates/snapdb-tui" }
 tar = "0.4"
 tempfile = "3.19"
 thiserror = "2.0"
