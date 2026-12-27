@@ -102,3 +102,53 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans
+
+  action-self-test:
+    name: PR Guardrail Action Self-Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build snapdb binary
+        run: cargo build --locked --bin snapdb
+      - name: Prepare fixture git repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIX="${RUNNER_TEMP}/action-fixture"
+          rm -rf "${FIX}" && mkdir -p "${FIX}"
+          cd "${FIX}"
+          git init -b main
+          git config user.name CI
+          git config user.email ci@local
+          sqlite3 dev.db "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users VALUES (1, 'a@example.com');"
+          echo "# fixture" > README.md
+          git add . && git commit -m "init"
+      - name: Test safe migration passes
+        id: safe_run
+        uses: ./
+        with:
+          snapdb-bin: ${{ github.workspace }}/target/debug/snapdb
+          working-directory: ${{ runner.temp }}/action-fixture
+          source: dev.db
+          command: sqlite3 "$DATABASE_PATH" "ALTER TABLE users ADD COLUMN plan TEXT DEFAULT 'free';"
+          comment-on-pr: "false"
+      - name: Verify safe migration outputs
+        shell: bash
+        run: |
+          test "${{ steps.safe_run.outputs.exit-code }}" = "0"
+          echo "${{ steps.safe_run.outputs.diff-markdown }}" | grep -q "users"
+      - name: Test destructive migration blocked with exit 6
+        id: bad_run
+        continue-on-error: true
+        uses: ./
+        with:
+          snapdb-bin: ${{ github.workspace }}/target/debug/snapdb
+          working-directory: ${{ runner.temp }}/action-fixture
+          command: sqlite3 "$DATABASE_PATH" "DROP TABLE users;"
+          comment-on-pr: "false"
+      - name: Verify destructive migration exit code
+        shell: bash
+        run: |
+          test "${{ steps.bad_run.outputs.exit-code }}" = "6"

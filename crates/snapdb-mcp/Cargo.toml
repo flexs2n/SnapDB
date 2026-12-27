@@ -1,14 +1,18 @@
 [package]
 name = "snapdb-mcp"
+description = "Zero-network stdio Model Context Protocol (MCP) server for SnapDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-snapdb-core = { path = "../snapdb-core" }
-snapdb-diff = { path = "../snapdb-diff" }
+snapdb-core.workspace = true
+snapdb-diff.workspace = true
 tokio.workspace = true

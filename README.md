@@ -277,6 +277,22 @@ flowchart TB
 
 ---
 
+## Guides & GitHub Action
+
+- **Framework & Agent Guides:** [Prisma & Drizzle](docs/guides/prisma-drizzle.md) · [Python (Alembic / Django)](docs/guides/python-alembic-django.md) · [Ruby on Rails](docs/guides/rails-activerecord.md) · [Parallel AI Coding Agents](docs/guides/parallel-coding-agents.md) · [Benchmarks](docs/benchmarks.md)
+
+Add automated PR migration guardrails + sticky schema/row diff comments to any repository with [`action.yml`](action.yml):
+
+```yaml
+- uses: flexs2n/SnapDB@v1
+  with:
+    source: dev.db
+    command: npx prisma migrate deploy
+    fail-on-destructive: "true"
+```
+
+---
+
 ## Security & Local-First Guarantees
 
 - **Strict Localhost Guardrail:** Refuses any non-loopback network host (including query `host`/`hostaddr`, `PGHOST`, and libpq key=value strings) with exit code `4`.

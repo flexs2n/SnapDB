@@ -1,10 +1,14 @@
 [package]
 name = "snapdb-cli"
+description = "Git for your local database — zero-daemon branching, Git worktree isolation, and migration guardrails"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 failpoints = ["snapdb-core/failpoints"]
@@ -18,13 +22,13 @@ clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-snapdb-anonymize = { path = "../snapdb-anonymize" }
-snapdb-core = { path = "../snapdb-core" }
-snapdb-diff = { path = "../snapdb-diff" }
-snapdb-engine = { path = "../snapdb-engine" }
-snapdb-mcp = { path = "../snapdb-mcp" }
-snapdb-proxy = { path = "../snapdb-proxy" }
-snapdb-tui = { path = "../snapdb-tui" }
+snapdb-anonymize.workspace = true
+snapdb-core.workspace = true
+snapdb-diff.workspace = true
+snapdb-engine.workspace = true
+snapdb-mcp.workspace = true
+snapdb-proxy.workspace = true
+snapdb-tui.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

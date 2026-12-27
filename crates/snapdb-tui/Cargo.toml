@@ -1,13 +1,17 @@
 [package]
 name = "snapdb-tui"
+description = "Interactive ratatui branch, snapshot, and diff viewer for SnapDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 crossterm.workspace = true
 ratatui.workspace = true
-snapdb-core = { path = "../snapdb-core" }
-snapdb-diff = { path = "../snapdb-diff" }
+snapdb-core.workspace = true
+snapdb-diff.workspace = true

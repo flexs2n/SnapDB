@@ -1,17 +1,21 @@
 [package]
 name = "snapdb-engine-duckdb"
+description = "DuckDB database engine adapter (Beta) for SnapDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 async-trait.workspace = true
 blake3.workspace = true
 serde_json.workspace = true
-snapdb-cow = { path = "../snapdb-cow" }
-snapdb-engine = { path = "../snapdb-engine" }
+snapdb-cow.workspace = true
+snapdb-engine.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
