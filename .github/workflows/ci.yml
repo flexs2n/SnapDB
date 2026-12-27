@@ -71,26 +71,29 @@ jobs:
             -out "${CERT_DIR}/server.crt" \
             -keyout "${CERT_DIR}/server.key" \
             -subj "/CN=localhost"
-          chmod 600 "${CERT_DIR}/server.key"
-          chown 999:999 "${CERT_DIR}/server.key" "${CERT_DIR}/server.crt" || chmod 644 "${CERT_DIR}/server.crt"
+          chmod 644 "${CERT_DIR}/server.key" "${CERT_DIR}/server.crt"
           docker run -d --rm --name snapdb-pg-tls \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=postgres \
             -p 127.0.0.1:5439:5432 \
-            -v "${CERT_DIR}/server.crt:/var/lib/postgresql/server.crt:ro" \
-            -v "${CERT_DIR}/server.key:/var/lib/postgresql/server.key:ro" \
+            -v "${CERT_DIR}:/certs:ro" \
+            --entrypoint sh \
             postgres:18 \
-            -c ssl=on \
-            -c ssl_cert_file=/var/lib/postgresql/server.crt \
-            -c ssl_key_file=/var/lib/postgresql/server.key
+            -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres:postgres /tmp/server.crt /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
           trap 'docker stop snapdb-pg-tls >/dev/null 2>&1 || true; rm -rf "${CERT_DIR}"' EXIT
+          READY=0
           for _ in $(seq 1 30); do
             if docker exec snapdb-pg-tls pg_isready -U postgres >/dev/null 2>&1; then
+              READY=1
               break
             fi
             sleep 1
           done
+          if [ "${READY}" -ne 1 ]; then
+            docker logs snapdb-pg-tls || true
+            exit 1
+          fi
           SNAPDB_TEST_PG_TLS_URL="postgres://postgres:postgres@127.0.0.1:5439/postgres?sslmode=require" \
             cargo test --locked -p snapdb-engine-postgres --test live_postgres live_postgres_tls_require_connects_and_checks_health -- --nocapture
 
