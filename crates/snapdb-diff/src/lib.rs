@@ -190,6 +190,9 @@ fn change_table_name(change: &SchemaChange) -> &str {
         SchemaChange::ViewAdded { view, .. }
         | SchemaChange::ViewDropped { view }
         | SchemaChange::ViewModified { view, .. } => view.as_str(),
+        SchemaChange::EnumAdded { name, .. }
+        | SchemaChange::EnumDropped { name }
+        | SchemaChange::EnumModified { name, .. } => name.as_str(),
     }
 }
 
@@ -295,6 +298,65 @@ mod tests {
         assert!(pg.contains("CREATE TABLE \"auth\".\"users\""), "got: {pg}");
         let my = format_sql_patch_for_dialect(&report, SqlDialect::Mysql);
         assert!(my.contains("CREATE TABLE `auth`.`users`"), "got: {my}");
+    }
+
+    #[test]
+    fn diffs_postgres_enums_with_safe_append_and_destructive_removal() {
+        let mut base = SchemaIr::empty();
+        base.enums.insert(
+            "billing_plan".to_string(),
+            vec!["free".to_string(), "pro".to_string()],
+        );
+
+        let mut appended = base.clone();
+        appended.enums.insert(
+            "billing_plan".to_string(),
+            vec![
+                "free".to_string(),
+                "pro".to_string(),
+                "enterprise".to_string(),
+            ],
+        );
+        let safe_changes = diff_schema(&base, &appended);
+        let safe_report = DiffReport {
+            base: "base".to_string(),
+            target: "target".to_string(),
+            schema_changes: safe_changes,
+            row_summary: Vec::new(),
+        };
+        let safe_violations = evaluate_guardrails(
+            &safe_report,
+            &GuardrailPolicy {
+                fail_on_destructive: true,
+                max_deletes: None,
+                fail_on_schema_drift: false,
+            },
+        );
+        assert!(safe_violations.is_empty());
+        let sql = format_sql_patch_for_dialect(&safe_report, SqlDialect::Postgres);
+        assert!(sql.contains("ALTER TYPE \"billing_plan\" ADD VALUE 'enterprise';"));
+
+        let mut narrowed = base.clone();
+        narrowed
+            .enums
+            .insert("billing_plan".to_string(), vec!["free".to_string()]);
+        let bad_changes = diff_schema(&base, &narrowed);
+        let bad_report = DiffReport {
+            base: "base".to_string(),
+            target: "target".to_string(),
+            schema_changes: bad_changes,
+            row_summary: Vec::new(),
+        };
+        let bad_violations = evaluate_guardrails(
+            &bad_report,
+            &GuardrailPolicy {
+                fail_on_destructive: true,
+                max_deletes: None,
+                fail_on_schema_drift: false,
+            },
+        );
+        assert_eq!(bad_violations.len(), 1);
+        assert!(bad_violations[0].message.contains("removed value"));
     }
 
     #[tokio::test]

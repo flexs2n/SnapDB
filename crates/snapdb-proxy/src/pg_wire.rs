@@ -72,7 +72,9 @@ pub fn rebuild_startup_packet(body: &[u8], target_database: &str) -> Vec<u8> {
     let mut replaced = false;
     for (k, v) in &mut pairs {
         if k == "database" {
-            *v = target_database.to_string();
+            if !is_passthrough_database(v) {
+                *v = target_database.to_string();
+            }
             replaced = true;
         }
     }
@@ -81,6 +83,12 @@ pub fn rebuild_startup_packet(body: &[u8], target_database: &str) -> Vec<u8> {
     }
 
     encode_startup_packet(&pairs)
+}
+
+pub fn is_passthrough_database(db_name: &str) -> bool {
+    matches!(db_name, "postgres" | "template0" | "template1")
+        || db_name.starts_with("prisma_migrate_shadow_db")
+        || db_name.starts_with("snapdb_")
 }
 
 pub fn encode_startup_packet(pairs: &[(String, String)]) -> Vec<u8> {
@@ -123,4 +131,38 @@ pub fn encode_ssl_request() -> [u8; 8] {
     buf[0..4].copy_from_slice(&8u32.to_be_bytes());
     buf[4..8].copy_from_slice(&PG_SSL_REQUEST_CODE.to_be_bytes());
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_app_database_but_passes_through_shadow_and_system_dbs() {
+        let app_pkt = encode_startup_packet(&[
+            ("user".to_string(), "postgres".to_string()),
+            ("database".to_string(), "app_dev".to_string()),
+        ]);
+        let rewritten = rebuild_startup_packet(&app_pkt[8..], "snapdb_br_feat");
+        let kv = parse_kv_pairs(&rewritten[8..]);
+        assert!(kv.contains(&("database".to_string(), "snapdb_br_feat".to_string())));
+
+        for passthrough in [
+            "postgres",
+            "template1",
+            "prisma_migrate_shadow_db_9c12ab",
+            "snapdb_repo_eph_01abc",
+        ] {
+            let pkt = encode_startup_packet(&[
+                ("user".to_string(), "postgres".to_string()),
+                ("database".to_string(), passthrough.to_string()),
+            ]);
+            let rebuilt = rebuild_startup_packet(&pkt[8..], "snapdb_br_feat");
+            let pairs = parse_kv_pairs(&rebuilt[8..]);
+            assert!(
+                pairs.contains(&("database".to_string(), passthrough.to_string())),
+                "expected {passthrough} to pass through untouched"
+            );
+        }
+    }
 }

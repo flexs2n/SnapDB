@@ -2,9 +2,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 
+use snapdb_engine_postgres::tools::build_pg_command;
 use snapdb_engine_postgres::{connect_dsn, rewrite_dsn_database};
 use tempfile::tempdir;
-use tokio::process::Command;
+use tokio::io::AsyncWriteExt;
 use tokio_postgres::Client;
 use ulid::Ulid;
 
@@ -78,18 +79,28 @@ pub async fn import_postgres_bundle(
         )));
     }
 
-    let out = Command::new("pg_restore")
-        .args([
-            "--no-owner",
-            "--no-privileges",
-            "--exit-on-error",
-            "--dbname",
-            target_dsn,
-        ])
-        .arg(&staged_dump)
-        .output()
+    let dump_bytes = fs::read(&staged_dump)?;
+    let mut restore_child = build_pg_command(
+        "pg_restore",
+        target_dsn,
+        &["--no-owner", "--no-privileges", "--exit-on-error"],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .map_err(|e| AnonymizeError::Database(format!("failed to invoke pg_restore: {e}")))?;
+
+    if let Some(mut stdin) = restore_child.stdin.take() {
+        stdin
+            .write_all(&dump_bytes)
+            .await
+            .map_err(|e| AnonymizeError::Database(format!("pg_restore stdin error: {e}")))?;
+    }
+    let out = restore_child
+        .wait_with_output()
         .await
-        .map_err(|e| AnonymizeError::Database(format!("failed to invoke pg_restore: {e}")))?;
+        .map_err(|e| AnonymizeError::Database(format!("pg_restore wait failed: {e}")))?;
     if !out.status.success() {
         return Err(AnonymizeError::Database(format!(
             "pg_restore failed: {}",
@@ -178,25 +189,21 @@ async fn export_postgres_inner(
 
     let scratch = tempdir()?;
     let dump_path = scratch.path().join(PG_PAYLOAD_ENTRY);
-    let dump_out = Command::new("pg_dump")
-        .args([
-            "--format=custom",
-            "--no-owner",
-            "--no-privileges",
-            "--dbname",
-            &staging_dsn,
-            "--file",
-        ])
-        .arg(&dump_path)
-        .output()
-        .await
-        .map_err(|e| AnonymizeError::Database(format!("failed to invoke pg_dump: {e}")))?;
+    let dump_out = build_pg_command(
+        "pg_dump",
+        &staging_dsn,
+        &["--format=custom", "--no-owner", "--no-privileges"],
+    )
+    .output()
+    .await
+    .map_err(|e| AnonymizeError::Database(format!("failed to invoke pg_dump: {e}")))?;
     if !dump_out.status.success() {
         return Err(AnonymizeError::Database(format!(
             "pg_dump failed: {}",
             String::from_utf8_lossy(&dump_out.stderr).trim()
         )));
     }
+    fs::write(&dump_path, &dump_out.stdout)?;
 
     let digest = hash_file_blake3(&dump_path)?;
     let size_bytes = fs::metadata(&dump_path)?.len();
@@ -384,8 +391,7 @@ async fn scan_postgres_for_pii(client: &Client) -> Result<Vec<PiiFinding>, Anony
 }
 
 async fn stream_pg_clone(src_dsn: &str, dst_dsn: &str) -> Result<(), AnonymizeError> {
-    let mut dump_child = Command::new("pg_dump")
-        .args(["--no-owner", "--no-privileges", "--dbname", src_dsn])
+    let mut dump_child = build_pg_command("pg_dump", src_dsn, &["--no-owner", "--no-privileges"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -397,8 +403,7 @@ async fn stream_pg_clone(src_dsn: &str, dst_dsn: &str) -> Result<(), AnonymizeEr
         .ok_or_else(|| AnonymizeError::Database("pg_dump stdout unavailable".to_string()))?;
     let dump_stderr_pipe = dump_child.stderr.take();
 
-    let mut psql_child = Command::new("psql")
-        .args(["-v", "ON_ERROR_STOP=1", "--dbname", dst_dsn])
+    let mut psql_child = build_pg_command("psql", dst_dsn, &["-v", "ON_ERROR_STOP=1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

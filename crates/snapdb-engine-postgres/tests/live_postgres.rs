@@ -49,7 +49,8 @@ async fn live_postgres_snapshot_branch_introspect_and_force_rewind() {
         });
         client
             .batch_execute(
-                "CREATE TABLE parents (
+                "CREATE TYPE billing_plan AS ENUM ('free', 'pro');
+                 CREATE TABLE parents (
                     tenant_id INTEGER NOT NULL,
                     id INTEGER NOT NULL,
                     label VARCHAR(50) NOT NULL,
@@ -109,6 +110,10 @@ async fn live_postgres_snapshot_branch_introspect_and_force_rewind() {
         Some("CASCADE")
     );
     assert!(schema.views.contains_key("active_parents"));
+    assert_eq!(
+        schema.enums.get("billing_plan"),
+        Some(&vec!["free".to_string(), "pro".to_string()])
+    );
 
     let parents = schema.tables.get("parents").expect("parents table");
     let label_col = parents

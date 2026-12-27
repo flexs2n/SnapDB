@@ -542,6 +542,7 @@ fn introspect_mysql(engine: &MysqlEngine, db: &str) -> Result<SchemaIr, EngineEr
         tables,
         views: BTreeMap::new(),
         triggers: BTreeMap::new(),
+        enums: BTreeMap::new(),
     })
 }
 

@@ -49,11 +49,13 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaIr, EngineError>
 
     let views = load_views(client).await?;
     let triggers = load_triggers(client).await?;
+    let enums = load_enums(client).await?;
 
     Ok(SchemaIr {
         tables,
         views,
         triggers,
+        enums,
     })
 }
 
@@ -299,6 +301,36 @@ async fn load_triggers(client: &Client) -> Result<BTreeMap<String, TriggerIr>, E
         );
     }
     Ok(triggers)
+}
+
+async fn load_enums(client: &Client) -> Result<BTreeMap<String, Vec<String>>, EngineError> {
+    let rows = client
+        .query(
+            "SELECT n.nspname, t.typname, e.enumlabel
+             FROM pg_type t
+             JOIN pg_enum e ON e.enumtypid = t.oid
+             JOIN pg_namespace n ON n.oid = t.typnamespace
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_temp_%'
+             ORDER BY n.nspname, t.typname, e.enumsortorder",
+            &[],
+        )
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+
+    let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in rows {
+        let schema: String = row.get(0);
+        let raw_name: String = row.get(1);
+        let label: String = row.get(2);
+        let name = if schema == "public" {
+            raw_name
+        } else {
+            format!("{schema}.{raw_name}")
+        };
+        enums.entry(name).or_default().push(label);
+    }
+    Ok(enums)
 }
 
 async fn load_columns(

@@ -51,6 +51,7 @@ pub fn introspect_schema(db_path: &Path) -> Result<SchemaIr, EngineError> {
         tables,
         views: BTreeMap::new(),
         triggers: BTreeMap::new(),
+        enums: BTreeMap::new(),
     })
 }
 

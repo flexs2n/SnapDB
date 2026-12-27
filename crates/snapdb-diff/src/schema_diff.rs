@@ -103,6 +103,18 @@ pub enum SchemaChange {
         table: String,
         definition: String,
     },
+    EnumAdded {
+        name: String,
+        values: Vec<String>,
+    },
+    EnumDropped {
+        name: String,
+    },
+    EnumModified {
+        name: String,
+        added_values: Vec<String>,
+        removed_values: Vec<String>,
+    },
 }
 
 pub fn diff_schema(base: &SchemaIr, target: &SchemaIr) -> Vec<SchemaChange> {
@@ -133,6 +145,7 @@ pub fn diff_schema(base: &SchemaIr, target: &SchemaIr) -> Vec<SchemaChange> {
 
     diff_views(&base.views, &target.views, &mut changes);
     diff_triggers(&base.triggers, &target.triggers, &mut changes);
+    diff_enums(&base.enums, &target.enums, &mut changes);
 
     changes
 }
@@ -348,6 +361,46 @@ fn diff_triggers(
                 table: trig.table.clone(),
                 definition: trig.definition.clone(),
             }),
+            _ => {}
+        }
+    }
+}
+
+fn diff_enums(
+    base_enums: &BTreeMap<String, Vec<String>>,
+    target_enums: &BTreeMap<String, Vec<String>>,
+    changes: &mut Vec<SchemaChange>,
+) {
+    for name in base_enums.keys() {
+        if !target_enums.contains_key(name) {
+            changes.push(SchemaChange::EnumDropped { name: name.clone() });
+        }
+    }
+    for (name, values) in target_enums {
+        match base_enums.get(name) {
+            None => changes.push(SchemaChange::EnumAdded {
+                name: name.clone(),
+                values: values.clone(),
+            }),
+            Some(prev) if prev != values => {
+                let added_values: Vec<String> = values
+                    .iter()
+                    .filter(|v| !prev.contains(v))
+                    .cloned()
+                    .collect();
+                let removed_values: Vec<String> = prev
+                    .iter()
+                    .filter(|v| !values.contains(v))
+                    .cloned()
+                    .collect();
+                if !added_values.is_empty() || !removed_values.is_empty() {
+                    changes.push(SchemaChange::EnumModified {
+                        name: name.clone(),
+                        added_values,
+                        removed_values,
+                    });
+                }
+            }
             _ => {}
         }
     }

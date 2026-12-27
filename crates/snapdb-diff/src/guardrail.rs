@@ -61,6 +61,25 @@ pub fn evaluate_guardrails(
                         message: format!("trigger '{trigger}' on '{table}' was dropped"),
                     });
                 }
+                SchemaChange::EnumDropped { name } => {
+                    violations.push(GuardrailViolation {
+                        rule: "fail_on_destructive".to_string(),
+                        message: format!("enum type '{name}' was dropped"),
+                    });
+                }
+                SchemaChange::EnumModified {
+                    name,
+                    removed_values,
+                    ..
+                } if !removed_values.is_empty() => {
+                    violations.push(GuardrailViolation {
+                        rule: "fail_on_destructive".to_string(),
+                        message: format!(
+                            "enum type '{name}' removed value(s): {}",
+                            removed_values.join(", ")
+                        ),
+                    });
+                }
                 SchemaChange::ColumnModified {
                     table,
                     column,

@@ -350,6 +350,37 @@ pub fn format_sql_patch_for_dialect(report: &DiffReport, dialect: SqlDialect) ->
             SchemaChange::TriggerDropped { trigger, .. } => {
                 lines.push(format!("DROP TRIGGER {};", dialect.quote(trigger)));
             }
+            SchemaChange::EnumAdded { name, values } => {
+                if dialect == SqlDialect::Postgres {
+                    let vals = values
+                        .iter()
+                        .map(|v| format!("'{}'", v.replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        "CREATE TYPE {} AS ENUM ({vals});",
+                        dialect.quote_qualified(name)
+                    ));
+                }
+            }
+            SchemaChange::EnumDropped { name } => {
+                if dialect == SqlDialect::Postgres {
+                    lines.push(format!("DROP TYPE {};", dialect.quote_qualified(name)));
+                }
+            }
+            SchemaChange::EnumModified {
+                name, added_values, ..
+            } => {
+                if dialect == SqlDialect::Postgres {
+                    for val in added_values {
+                        lines.push(format!(
+                            "ALTER TYPE {} ADD VALUE '{}';",
+                            dialect.quote_qualified(name),
+                            val.replace('\'', "''")
+                        ));
+                    }
+                }
+            }
             SchemaChange::ForeignKeyDropped { .. }
             | SchemaChange::CheckConstraintAdded { .. }
             | SchemaChange::CheckConstraintDropped { .. } => {}
@@ -427,6 +458,24 @@ fn describe_schema_change(change: &SchemaChange) -> String {
         }
         SchemaChange::TriggerModified { trigger, table, .. } => {
             format!("~ trigger {trigger} on {table}")
+        }
+        SchemaChange::EnumAdded { name, values } => {
+            format!("+ enum {name} ({})", values.join(", "))
+        }
+        SchemaChange::EnumDropped { name } => format!("- enum {name}"),
+        SchemaChange::EnumModified {
+            name,
+            added_values,
+            removed_values,
+        } => {
+            let mut parts = Vec::new();
+            if !added_values.is_empty() {
+                parts.push(format!("+{}", added_values.join(",+")));
+            }
+            if !removed_values.is_empty() {
+                parts.push(format!("-{}", removed_values.join(",-")));
+            }
+            format!("~ enum {name} ({})", parts.join(" "))
         }
     }
 }

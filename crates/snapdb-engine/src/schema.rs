@@ -9,6 +9,8 @@ pub struct SchemaIr {
     pub views: BTreeMap<String, ViewIr>,
     #[serde(default)]
     pub triggers: BTreeMap<String, TriggerIr>,
+    #[serde(default)]
+    pub enums: BTreeMap<String, Vec<String>>,
 }
 
 impl SchemaIr {
@@ -17,6 +19,7 @@ impl SchemaIr {
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
             triggers: BTreeMap::new(),
+            enums: BTreeMap::new(),
         }
     }
 

@@ -33,6 +33,7 @@ pub fn introspect_schema(conn: &Connection) -> Result<SchemaIr, EngineError> {
         tables,
         views,
         triggers,
+        enums: BTreeMap::new(),
     })
 }
 

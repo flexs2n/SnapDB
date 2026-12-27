@@ -1,4 +1,5 @@
 mod introspect;
+pub mod tools;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,7 +12,6 @@ use snapdb_engine::{
     BranchReceipt, CanonicalRow, ConnectionBlocker, DatabaseEngine, EngineError, ReadSession,
     SchemaIr, SnapshotReceipt, TableIr, validate_local_dsn,
 };
-use tokio::process::Command;
 use tokio_postgres::{Client, NoTls};
 use url::Url;
 use zeroize::Zeroizing;
@@ -543,12 +543,12 @@ fn is_template_busy_error(msg: &str) -> bool {
 }
 
 async fn stream_pg_dump_to_psql(src_dsn: &str, dst_dsn: &str) -> Result<(), EngineError> {
-    let mut dump_child = Command::new("pg_dump")
-        .args(["--no-owner", "--no-privileges", "--dbname", src_dsn])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| EngineError::Backend(format!("failed to invoke pg_dump: {e}")))?;
+    let mut dump_child =
+        tools::build_pg_command("pg_dump", src_dsn, &["--no-owner", "--no-privileges"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| EngineError::Backend(format!("failed to invoke pg_dump: {e}")))?;
 
     let dump_stdout = dump_child
         .stdout
@@ -556,8 +556,7 @@ async fn stream_pg_dump_to_psql(src_dsn: &str, dst_dsn: &str) -> Result<(), Engi
         .ok_or_else(|| EngineError::Backend("pg_dump stdout pipe unavailable".to_string()))?;
     let dump_stderr_pipe = dump_child.stderr.take();
 
-    let mut psql_child = Command::new("psql")
-        .args(["-v", "ON_ERROR_STOP=1", "--dbname", dst_dsn])
+    let mut psql_child = tools::build_pg_command("psql", dst_dsn, &["-v", "ON_ERROR_STOP=1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
